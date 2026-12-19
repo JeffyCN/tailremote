@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Static Openbox configuration for the TailRemote remote-desktop session.
+     Deliberately minimal: everything not listed here uses Openbox defaults. -->
+<openbox_config xmlns="http://openbox.org/3.4/xml">
+  <theme>
+    <name>Onyx</name>
+    <titleLayout>NLIMC</titleLayout>
+    <keepBorder>yes</keepBorder>
+  </theme>
+  <placement>
+    <policy>Smart</policy>
+    <center>yes</center>
+  </placement>
+  <screen edgeStrength="200">
+    <popupTime>0</popupTime>
+  </screen>
+</openbox_config>

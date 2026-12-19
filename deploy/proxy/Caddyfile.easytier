@@ -1,0 +1,27 @@
+# Optional Caddy alternative for EasyTier-only HTTPS + Windows zero-token access.
+# Benefits: automatic local CA (tls internal) so mobile/desktop browsers get
+# HTTPS Secure Context (native navigator.clipboard) once the Caddy root CA is trusted.
+#
+# Run: caddy run --config Caddyfile.easytier
+
+{
+    auto_https disable_redirects
+}
+
+https://{$EASYTIER_GATEWAY_IP}:7441 {
+    bind {$EASYTIER_GATEWAY_IP}
+    tls internal
+    @blocked not remote_ip {$EASYTIER_CIDR} 127.0.0.1/32
+    respond @blocked 403
+    reverse_proxy {$WIN_HOST_IP}:7444 {
+        header_up Cookie "tr_direct={$LAB_WIN_TOKEN}"
+    }
+}
+
+https://{$EASYTIER_GATEWAY_IP}:7445 {
+    bind {$EASYTIER_GATEWAY_IP}
+    tls internal
+    @blocked not remote_ip {$EASYTIER_CIDR} 127.0.0.1/32
+    respond @blocked 403
+    reverse_proxy {$LINUX_HOST_IP:127.0.0.1}:7444
+}

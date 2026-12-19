@@ -1,0 +1,32 @@
+[Unit]
+Description=TailRemote EasyTier Zero-Token Gateway & Portal
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tailremote-gateway
+Group=tailremote-gateway
+WorkingDirectory=/opt/tailremote/deploy/proxy
+# Secrets and TLS material are handed to the service by systemd as
+# credentials: they live root-only in /etc/tailremote and appear for the
+# service user only under $CREDENTIALS_DIRECTORY. leaf.crt / leaf.key enable
+# HTTPS, which browsers require for the Secure Context (navigator.clipboard).
+LoadCredential=gateway:/etc/tailremote/gateway.json
+LoadCredential=cert:/etc/tailremote/leaf.crt
+LoadCredential=key:/etc/tailremote/leaf.key
+ExecStart=/usr/bin/python3 /opt/tailremote/deploy/proxy/easytier_gateway.py --config ${CREDENTIALS_DIRECTORY}/gateway --cert ${CREDENTIALS_DIRECTORY}/cert --key ${CREDENTIALS_DIRECTORY}/key
+Restart=on-failure
+RestartSec=3
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

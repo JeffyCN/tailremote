@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Static root menu for the TailRemote remote-desktop session:
+     the common programs only (terminals, file managers, browsers).
+     Entries for programs that are not installed simply fail to launch. -->
+<openbox_menu xmlns="http://openbox.org/3.4/xml/menu">
+  <menu id="root-menu" label="TailRemote">
+    <item label="Terminal (xfce4)">
+      <action name="Execute"><command>xfce4-terminal</command></action>
+    </item>
+    <item label="Terminal (xterm)">
+      <action name="Execute"><command>xterm</command></action>
+    </item>
+    <separator/>
+    <item label="Files (pcmanfm)">
+      <action name="Execute"><command>pcmanfm</command></action>
+    </item>
+    <item label="Files (thunar)">
+      <action name="Execute"><command>thunar</command></action>
+    </item>
+    <item label="Files (nautilus)">
+      <action name="Execute"><command>nautilus</command></action>
+    </item>
+    <separator/>
+    <item label="Browser (chromium)">
+      <action name="Execute"><command>chromium</command></action>
+    </item>
+    <item label="Browser (firefox)">
+      <action name="Execute"><command>firefox</command></action>
+    </item>
+  </menu>
+</openbox_menu>

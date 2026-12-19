@@ -1,0 +1,43 @@
+[Unit]
+Description=TailRemote Linux Host (EasyTier LAN Only)
+After=network-online.target
+Wants=network-online.target
+# Anti restart-storm: at most 5 starts in 60 s, then the unit stays down
+# (clear it with: systemctl reset-failed tailremote-linux.service).
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tailremote
+# Remote audio reads /dev/snd; keep device access (no PrivateDevices=yes).
+SupplementaryGroups=audio
+StateDirectory=tailremote
+RuntimeDirectory=tailremote
+Environment=HOME=/var/lib/tailremote
+WorkingDirectory=/var/lib/tailremote
+# Bind strictly to this machine's EasyTier IP; allow the EasyTier CIDR only.
+# @BIND_IP@, @ALLOW_CIDR@, @INSTALL_DIR@ and @SESSION_SCRIPT@ are replaced with
+# real values at install time by install-linux-service.sh.
+ExecStart=@INSTALL_DIR@/linux/build/trlinux start \
+  --foreground \
+  --bind @BIND_IP@ \
+  --port 7444 \
+  --allow-cidr @ALLOW_CIDR@ \
+  --no-token \
+  --display :97 \
+  --session @SESSION_SCRIPT@ \
+  --web-root @INSTALL_DIR@/web \
+  --state /run/tailremote/trlinux.json
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

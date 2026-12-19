@@ -1,0 +1,52 @@
+{
+  "_comment": "Origin/Referer are rewritten to the upstream origin; client cookies named tr_direct/tr_token/<cookie_name> and the same Set-Cookie headers coming back are stripped before this target's token is injected; no manual Origin or cookie handling is needed. max_connections caps concurrent connections per server, max_per_ip caps them per source address (over-limit gets 503).",
+  "bind_ip": "10.144.144.10",
+  "portal_port": 7440,
+  "max_connections": 64,
+  "max_per_ip": 16,
+  "allow_cidrs": [
+    "10.144.144.0/24",
+    "127.0.0.1/32"
+  ],
+  "helper_js_path": "/opt/tailremote/web-overlay/tr-lan-helper.js",
+  "targets": [
+    {
+      "name": "windows-host (Primary)",
+      "role": "Windows Host",
+      "listen_port": 7441,
+      "upstream_host": "10.144.144.20",
+      "upstream_port": 7444,
+      "cookie_name": "tr_direct",
+      "windows_token": "REPLACE_WITH_WINDOWS_TOKEN_A",
+      "inject_helper": true
+    },
+    {
+      "name": "win-host-b",
+      "role": "Windows Host",
+      "listen_port": 7442,
+      "upstream_host": "10.144.144.30",
+      "upstream_port": 7444,
+      "cookie_name": "tr_direct",
+      "windows_token": "REPLACE_WITH_WINDOWS_TOKEN_B",
+      "inject_helper": true
+    },
+    {
+      "name": "win-host-c",
+      "role": "Windows Host",
+      "listen_port": 7443,
+      "upstream_host": "10.144.144.40",
+      "upstream_port": 7444,
+      "cookie_name": "tr_direct",
+      "windows_token": "REPLACE_WITH_WINDOWS_TOKEN_C",
+      "inject_helper": true
+    },
+    {
+      "name": "linux-host (Headless Xvfb)",
+      "role": "Linux Self-Hosted",
+      "listen_port": 7445,
+      "upstream_host": "127.0.0.1",
+      "upstream_port": 7444,
+      "inject_helper": true
+    }
+  ]
+}

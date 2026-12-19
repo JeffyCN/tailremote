@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import Network
 import ServiceManagement
 
 @main
@@ -27,53 +26,19 @@ enum TailRemoteApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let host = HostController()
-    private let updater: AppUpdater
-    var statusItem: NSStatusItem!
-
-    init(updater: AppUpdater? = nil) {
-        self.updater = updater ?? .shared
-        super.init()
-    }
+    private var statusItem: NSStatusItem!
     private var server: HostHTTPServer!
     private var startupError: String?
     private var peers: [DesktopPeer] = []
     private var discoveryMessage: String = AppLanguage.t("menu.looking")
-    private var menuDiscoveryGen: UInt64 = 0
-    private weak var openMenu: NSMenu?
-    var mainWindow: MainWindowController?
+    private var discoveryTask: Task<Void, Never>?
+    private var mainWindow: MainWindowController?
     private var recent: [String: String] {
         get { UserDefaults.standard.dictionary(forKey: "RecentDesktopNames") as? [String: String] ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: "RecentDesktopNames") }
     }
 
-    static func makeMainMenu(target: AnyObject? = nil) -> NSMenu {
-        let mainMenu = NSMenu()
-        let appMenuItem = NSMenuItem()
-        mainMenu.addItem(appMenuItem)
-        let appMenu = NSMenu()
-        let quitItem = NSMenuItem(
-            title: AppLanguage.t("menu.quit"),
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        quitItem.keyEquivalentModifierMask = .command
-        quitItem.target = target ?? NSApplication.shared
-        appMenu.addItem(quitItem)
-        appMenuItem.submenu = appMenu
-        return mainMenu
-    }
-
-    static func installMainMenu(on app: NSApplication, target: AnyObject? = nil) {
-        app.mainMenu = makeMainMenu(target: target ?? app)
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Self.installMainMenu(on: NSApp)
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
-        #else
-        let uiTestMode = false
-        #endif
         let headlessLaunch = CommandLine.arguments.contains("--headless")
         let loginLaunch = headlessLaunch || NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == AEKeyword(keyAELaunchedAsLogInItem)
@@ -85,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         let defaults = UserDefaults.standard
-        if !uiTestMode && !defaults.bool(forKey: "ConfiguredLoginItem") {
+        if !defaults.bool(forKey: "ConfiguredLoginItem") {
             let loginItem = SMAppService.mainApp
             do {
                 if loginItem.status != .enabled && loginItem.status != .requiresApproval {
@@ -98,22 +63,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let resources = Bundle.main.resourceURL!.appendingPathComponent("Web")
-        let transfer = host.transfer
         server = HostHTTPServer(
             webRoot: resources,
-            port: uiTestMode ? 0 : TSAccess.localPort,
             handler: { [host] request in
                 await host.handle(request)
             },
-            createUpload: { filename, destination, relativePath, transferId, isDirectory, destinationPath in
-                try await HTTPFileIO.run {
-                    try transfer.createUploadFileWithLease(
+            createUpload: { [host] filename, destination, relativePath, transferId, isDirectory in
+                try await MainActor.run {
+                    try host.transfer.createUploadFile(
                         filename: filename,
                         destination: destination,
                         relativePath: relativePath,
                         transferId: transferId,
-                        isDirectory: isDirectory,
-                        destinationPath: destinationPath
+                        isDirectory: isDirectory
                     )
                 }
             },
@@ -122,19 +84,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let entry = host.transfer.download(for: token) else { return nil }
                     return (entry.url, entry.name)
                 }
-            },
-            localKeyURL: uiTestMode ? nil : LocalKeyStore.defaultURL
-        )
-        host.onDirectConfigChanged = { [server] config, done in
-            guard let server else { done(nil); return }
-            Task {
-                do {
-                    try await server.configureDirect(config)
-                    await MainActor.run { done(nil) }
-                } catch {
-                    await MainActor.run { done(error) }
-                }
             }
+        )
+        host.onDirectConfigChanged = { [server] config in
+            guard let server else { return }
+            try await server.configureDirect(config)
         }
         Task {
             do { try await server.run() }
@@ -144,153 +98,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         if !loginLaunch { showMainWindow(refreshPeers: false) }
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if uiTestMode {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do { try await self.server.waitUntilListening() }
-                catch {
-                    fputs("[ui-test] server failed\n", stderr)
-                    exit(1)
-                }
-                RunLoop.main.perform(inModes: [.default]) {
-                    MainActor.assumeIsolated {
-                        UITestHarness.run(delegate: self, args: CommandLine.arguments)
-                    }
-                }
-            }
-            return
-        }
-        #endif
-        Task { [weak self] in
-            guard let self else { return }
+        Task {
             do {
-                try await self.server.waitUntilListening()
-                if self.host.directConfig.enabled {
-                    self.host.updateDirect(enabled: true) { [weak self] result in
-                        if case .failure(let error) = result {
-                            NSLog("TailRemote Direct Network: %@", error.localizedDescription)
-                        } else {
-                            self?.mainWindow?.model.refreshLocal()
-                        }
+                try await server.waitUntilListening()
+                if host.directConfig.enabled {
+                    do {
+                        _ = try await host.updateDirect(enabled: true)
+                        mainWindow?.model.refreshLocal()
+                    } catch {
+                        NSLog("TailRemote Direct Network: %@", error.localizedDescription)
                     }
                 }
-                Task { [weak self] in
-                    guard let self else { return }
-                    do { try await self.host.displays.restoreVirtual() }
-                    catch { self.host.displayError = error.localizedDescription }
-                    self.mainWindow?.model.refreshLocal()
+                Task {
+                    do { try await host.displays.restoreVirtual() }
+                    catch { host.displayError = error.localizedDescription }
+                    mainWindow?.model.refreshLocal()
                 }
-                self.updater.startAutomaticChecks()
-                self.startTailnetObservers()
-                await self.connectTailnet()
+                AppUpdater.shared.startAutomaticChecks()
+                await connectTailnet()
             } catch {
-                self.startupError = error.localizedDescription
+                startupError = error.localizedDescription
             }
         }
     }
 
-    private var logTailnetErrors = false
-    private lazy var tailnetRecovery = TailnetRecoveryController(
-        sync: { [weak self] in
-            guard let self else { return true }
-            return await self.executeTailnetSync(logErrors: self.logTailnetErrors)
-        }
-    )
-    private var wakeObserver: NSObjectProtocol?
-    private var pathMonitor: NWPathMonitor?
-    private let pathMonitorQueue = DispatchQueue(label: "com.reddawn.tailremote.path-monitor", qos: .utility)
-    private var lastNetworkPathStatus: NWPath.Status?
-
-    private func startTailnetObservers() {
-        if wakeObserver == nil {
-            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didWakeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.tailnetRecovery.handleWake()
-                }
-            }
-        }
-        if pathMonitor == nil {
-            let monitor = NWPathMonitor()
-            monitor.pathUpdateHandler = { [weak self] path in
-                let status = path.status
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    let hadInitialSnapshot = self.lastNetworkPathStatus != nil
-                    self.lastNetworkPathStatus = status
-                    if hadInitialSnapshot && status == .satisfied {
-                        self.tailnetRecovery.handleNetworkSatisfied(isConnected: self.isTailnetOnline)
-                    }
-                }
-            }
-            monitor.start(queue: pathMonitorQueue)
-            pathMonitor = monitor
-        }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
-        #else
-        let uiTestMode = false
-        #endif
-        if !uiTestMode, let server {
-            LocalKeyStore.remove(at: LocalKeyStore.defaultURL, matching: server.localKey)
-        }
-        tailnetRecovery.stop()
-        menuDiscoveryGen &+= 1
-        pathMonitor?.cancel()
-        pathMonitor = nil
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
-        }
-    }
+    private var tailnetSyncTask: Task<Void, Never>?
 
     private func connectTailnet() async {
         await syncTailnetStatus(logErrors: true)
-        mainWindow?.model.refreshPeers(skipSync: true)
+        if let model = mainWindow?.model {
+            await model.refreshPeers(skipSync: true)
+        }
     }
 
     private func syncTailnetStatus(logErrors: Bool = false) async {
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if UITestHarness.isEnabled(CommandLine.arguments) { return }
-        #endif
-        if logErrors { logTailnetErrors = true }
-        await tailnetRecovery.performSync()
-    }
-
-    private var isTailnetOnline: Bool { host.access?.online == true }
-
-    private func executeTailnetSync(logErrors: Bool) async -> Bool {
-        let wasConnected = isTailnetOnline
-        do {
-            let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
-            guard !Task.isCancelled else { return isTailnetOnline }
-            await server.setRemoteURL(access.url)
-            host.access = access
-            host.networkError = access.online ? nil : TSAccess.AccessError.reconnecting.errorDescription
-        } catch is CancellationError {
-            return isTailnetOnline
-        } catch {
-            guard !Task.isCancelled else { return isTailnetOnline }
-            if TSAccess.preservesRemoteOriginOnError(error) {
-                await server.markRemoteUnavailable()
-            } else {
-                await server.setRemoteURL(nil)
-            }
-            host.access = nil
-            host.networkError = error.localizedDescription
-            if logErrors {
-                NSLog("TailRemote Tailscale: %@", error.localizedDescription)
-            }
+        if let existing = tailnetSyncTask {
+            await existing.value
+            return
         }
-        mainWindow?.model.refreshLocal()
-        return isTailnetOnline
+        let task = Task {
+            defer { tailnetSyncTask = nil }
+            let wasConnected = host.access != nil
+            do {
+                let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
+                await server.setRemoteURL(access.url)
+                host.access = access
+                host.networkError = nil
+            } catch {
+                await server.setRemoteURL(nil)
+                host.access = nil
+                host.networkError = error.localizedDescription
+                if logErrors {
+                    NSLog("TailRemote Tailscale: %@", error.localizedDescription)
+                }
+            }
+            mainWindow?.model.refreshLocal()
+        }
+        tailnetSyncTask = task
+        await task.value
     }
 
     private static let peerItemTag = 100
@@ -356,90 +221,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if host.networkError != nil {
             menu.addItem(withTitle: AppLanguage.t("menu.connectTailscale"), action: #selector(connectAgain), keyEquivalent: "").target = self
         }
-        let updateTitle: String?
-        switch updater.state {
-        case .available(let release):
+        let updateTitle: String
+        if let release = AppUpdater.shared.availableRelease {
             updateTitle = AppLanguage.t("menu.updateAvailable", ["version": release.version])
-        case .downloading(let version, let progress):
-            updateTitle = AppLanguage.t("update.downloading", ["version": version, "pct": "\(Int(progress * 100))"])
-        case .verifying:
-            updateTitle = AppLanguage.t("update.verifying")
-        case .installing:
-            updateTitle = AppLanguage.t("update.installing")
-        case .idle, .checking, .error:
-            updateTitle = nil
+        } else {
+            updateTitle = AppLanguage.t("menu.checkUpdates")
         }
-        if let updateTitle {
-            menu.addItem(withTitle: updateTitle, action: #selector(checkForUpdates), keyEquivalent: "").target = self
-        }
+        menu.addItem(withTitle: updateTitle, action: #selector(checkForUpdates), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: AppLanguage.t("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     @objc private func checkForUpdates() {
-        showMainWindow(refreshPeers: false)
-        switch updater.state {
-        case .available(let release):
-            updater.presentAvailableUpdate(release)
-        case .idle, .error:
-            updater.checkForUpdates(manual: true)
-        case .checking, .downloading, .verifying, .installing:
-            break
-        }
+        Task { await AppUpdater.shared.checkForUpdates(manual: true) }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        menuDiscoveryGen &+= 1
-        openMenu = menu
-        let gen = menuDiscoveryGen
-        PeerDiscovery.discover(recent: recent) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self, let menu = self.openMenu, self.menuDiscoveryGen == gen else { return }
-                switch result {
-                case .success(let found):
-                    self.peers = found
-                    self.discoveryMessage = AppLanguage.t("menu.noPeers")
-                case .failure(let error):
-                    self.peers = []
-                    self.discoveryMessage = error.localizedDescription
-                }
-                self.updatePeerItemsInPlace(in: menu)
+        discoveryTask?.cancel()
+        discoveryTask = Task {
+            do {
+                let found = try await PeerDiscovery.discover(recent: recent)
+                guard !Task.isCancelled else { return }
+                peers = found
+                discoveryMessage = AppLanguage.t("menu.noPeers")
+            } catch {
+                guard !Task.isCancelled else { return }
+                peers = []
+                discoveryMessage = error.localizedDescription
             }
+            updatePeerItemsInPlace(in: menu)
         }
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        menuDiscoveryGen &+= 1
-        if openMenu === menu { openMenu = nil }
+        discoveryTask?.cancel()
+        discoveryTask = nil
     }
 
     @objc private func openDesktop(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        openPeer(id: id, fallbackTitle: sender.title)
+        let title = sender.title
+        Task { await openPeer(id: id, fallbackTitle: title) }
     }
+
+    nonisolated static let preferredChromeBundleIDs: [String] = [
+        "com.google.Chrome",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.canary"
+    ]
 
     nonisolated static let chromiumAppModeBundleIDs: [String] = [
         "com.google.Chrome",
         "com.google.Chrome.beta",
-        "com.google.Chrome.dev",
         "com.google.Chrome.canary",
         "com.microsoft.edgemac",
-        "com.microsoft.edgemac.Beta",
-        "com.microsoft.edgemac.Dev",
-        "com.microsoft.edgemac.Canary",
-        "com.brave.Browser",
-        "com.brave.Browser.beta",
-        "com.brave.Browser.nightly",
-        "org.chromium.Chromium",
-        "net.imput.helium",
-        "com.vivaldi.Vivaldi",
-        "com.vivaldi.Vivaldi.snapshot"
+        "com.brave.Browser"
     ]
-
-    nonisolated static func isRecognizedChromiumAppModeBundleID(_ bundleID: String) -> Bool {
-        let lower = bundleID.lowercased()
-        return chromiumAppModeBundleIDs.contains { $0.lowercased() == lower }
-    }
 
     nonisolated static func resolveViewerAppModeTarget(
         for url: URL,
@@ -447,17 +284,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaultAppURL: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) },
         bundleIDForAppURL: (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier }
     ) -> (appURL: URL, bundleID: String)? {
-        if let appURL = defaultAppURL(url),
-           let bundleID = bundleIDForAppURL(appURL),
-           isRecognizedChromiumAppModeBundleID(bundleID) {
+        let defaultTarget: (appURL: URL, bundleID: String)? = {
+            guard let appURL = defaultAppURL(url),
+                  let bundleID = bundleIDForAppURL(appURL) else { return nil }
             return (appURL, bundleID)
+        }()
+
+        // 1. If the user's default browser is already Google Chrome (any channel), use it.
+        if let defaultTarget, preferredChromeBundleIDs.contains(defaultTarget.bundleID) {
+            return defaultTarget
         }
-        for candidateID in chromiumAppModeBundleIDs {
-            if let appURL = appURLForBundleID(candidateID),
-               let resolvedID = bundleIDForAppURL(appURL),
-               isRecognizedChromiumAppModeBundleID(resolvedID) {
-                return (appURL, resolvedID)
+        // 2. Otherwise prioritize Google Chrome (stable, then beta/canary) when installed.
+        for candidateID in preferredChromeBundleIDs {
+            if let chromeURL = appURLForBundleID(candidateID),
+               let resolvedID = bundleIDForAppURL(chromeURL),
+               chromiumAppModeBundleIDs.contains(resolvedID) {
+                return (chromeURL, resolvedID)
             }
+        }
+        // 3. Fall back to the system default browser if it is Chromium-based.
+        if let defaultTarget, chromiumAppModeBundleIDs.contains(defaultTarget.bundleID) {
+            return defaultTarget
         }
         return nil
     }
@@ -519,9 +366,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .filter { !$0.isEmpty }
             .map { $0.lowercased() + " \u{00B7}" }
         guard !prefixes.isEmpty else { return false }
+        let bundleIDs = Self.chromiumAppModeBundleIDs + ["com.apple.Safari"]
         for app in NSWorkspace.shared.runningApplications {
-            guard let bid = app.bundleIdentifier,
-                  Self.isRecognizedChromiumAppModeBundleID(bid) || bid == "com.apple.Safari" else { continue }
+            guard let bid = app.bundleIdentifier, bundleIDs.contains(bid) else { continue }
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             if let windows = Self.axElements(axApp, kAXWindowsAttribute) {
                 for window in windows {
@@ -537,7 +384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return true
                 }
             }
-            // Check the app's Window menu for windows in fullscreen Spaces.
+            // Windows in native macOS fullscreen Spaces are omitted from kAXWindowsAttribute,
+            // but remain listed in the app's Window menu across all Spaces.
             if focusViewerWindowViaWindowMenu(axApp: axApp, app: app, prefixes: prefixes) {
                 return true
             }
@@ -550,17 +398,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private weak var hubModel: HubViewModel?
 
-    private func openViewerURL(
-        _ url: URL,
-        peerName: String,
-        completion: @escaping @MainActor ((opened: Bool, focusedExisting: Bool)) -> Void
-    ) {
+    private func openViewerURL(_ url: URL, peerName: String) async -> (opened: Bool, focusedExisting: Bool) {
         if focusExistingViewerWindow(peerName: peerName, host: url.host) {
-            completion((true, true))
-            return
+            return (true, true)
         }
         if let target = Self.resolveViewerAppModeTarget(for: url),
            let bundle = Bundle(url: target.appURL) {
+            // When Chromium is already running, launching its executable directly
+            // forwards `--app=` to the existing instance (LaunchServices ignores
+            // arguments for running apps). When it is NOT running, use LaunchServices
+            // (`openApplication`) so macOS initializes the app bundle properly instead
+            // of bouncing once and exiting without a window.
             let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleID).isEmpty
             if isRunning, let executable = bundle.executableURL {
                 let proc = Process()
@@ -569,98 +417,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
                 if (try? proc.run()) != nil {
-                    completion((true, false))
-                    return
+                    return (true, false)
                 }
             } else {
                 let config = NSWorkspace.OpenConfiguration()
                 config.arguments = ["--app=\(url.absoluteString)"]
                 config.activates = true
-                NSWorkspace.shared.openApplication(at: target.appURL, configuration: config) { app, _ in
-                    DispatchQueue.main.async {
-                        if app != nil {
-                            completion((true, false))
-                        } else {
-                            completion((NSWorkspace.shared.open(url), false))
-                        }
-                    }
+                if (try? await NSWorkspace.shared.openApplication(at: target.appURL, configuration: config)) != nil {
+                    return (true, false)
                 }
-                return
             }
         }
-        completion((NSWorkspace.shared.open(url), false))
+        return (NSWorkspace.shared.open(url), false)
     }
 
-    private func openPeer(id: String, fallbackTitle: String) {
+    private func openPeer(id: String, fallbackTitle: String) async {
         guard !openingPeerIDs.contains(id) else { return }
         openingPeerIDs.append(id)
-        let presentError: @MainActor (Error) -> Void = { [weak self] error in
-            guard let self else { return }
-            self.openingPeerIDs.removeAll { $0 == id }
+        defer { openingPeerIDs.removeAll { $0 == id } }
+        do {
+            let nodes = try await TSAccess.peers()
+            guard let node = nodes.first(where: { $0.ID == id && $0.Online }),
+                  let url = node.url else { throw CocoaError(.fileNoSuchFile) }
+            let peerName = peers.first { $0.id == id }?.name ?? fallbackTitle
+            let result = await openViewerURL(url, peerName: peerName)
+            if result.opened {
+                recent[id] = peerName
+                hubModel?.setPeerViewing(id: id, viewing: true)
+                let cooldownNs: UInt64 = result.focusedExisting ? 500_000_000 : 3_000_000_000
+                try? await Task.sleep(nanoseconds: cooldownNs)
+                if let actual = await PeerDiscovery.probeViewing(url: url) {
+                    hubModel?.setPeerViewing(id: id, viewing: actual)
+                }
+            }
+        } catch {
             NonModalAlert.presentError(
                 tag: "open-peer-failed",
                 title: AppLanguage.t("alert.openFailed", ["name": fallbackTitle]),
                 summary: AppLanguage.t("alert.checkTailscale"),
                 context: "Open remote desktop (\(fallbackTitle))",
                 rawError: error.localizedDescription,
-                status: "peer=\(fallbackTitle), tailscaleConnected=\(self.host.access != nil), networkError=\(self.host.networkError ?? "none")"
+                status: "peer=\(fallbackTitle), tailscaleConnected=\(host.access != nil), networkError=\(host.networkError ?? "none")"
             )
-        }
-        TSAccess.peers { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .failure(let error):
-                    presentError(error)
-                case .success(let nodes):
-                    guard let node = nodes.first(where: { $0.ID == id && $0.Online }),
-                          let url = node.url else {
-                        presentError(CocoaError(.fileNoSuchFile))
-                        return
-                    }
-                    let peerName = self.peers.first { $0.id == id }?.name ?? fallbackTitle
-                    self.openViewerURL(url, peerName: peerName) { [weak self] openResult in
-                        guard let self else { return }
-                        guard openResult.opened else {
-                            self.openingPeerIDs.removeAll { $0 == id }
-                            return
-                        }
-                        self.recent[id] = peerName
-                        self.hubModel?.setPeerViewing(id: id, viewing: true)
-                        let cooldown: TimeInterval = openResult.focusedExisting ? 0.5 : 3.0
-                        DispatchQueue.main.asyncAfter(deadline: .now() + cooldown) { [weak self] in
-                            PeerDiscovery.probeViewing(url: url) { actual in
-                                DispatchQueue.main.async {
-                                    guard let self else { return }
-                                    if let actual {
-                                        self.hubModel?.setPeerViewing(id: id, viewing: actual)
-                                    }
-                                    self.openingPeerIDs.removeAll { $0 == id }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
-    @objc func openMainWindow() {
+    @objc private func openMainWindow() {
         showMainWindow(refreshPeers: true)
     }
 
-    func showMainWindow(refreshPeers: Bool) {
+    private func showMainWindow(refreshPeers: Bool) {
         if mainWindow == nil {
             let model = HubViewModel(
                 host: host,
-                updater: updater,
-                onSyncTailnet: { [weak self] done in
-                    Task {
-                        await self?.syncTailnetStatus()
-                        done()
-                    }
-                },
-                onOpenPeer: { [weak self] peer in self?.openPeer(id: peer.id, fallbackTitle: peer.name) },
+                onSyncTailnet: { [weak self] in await self?.syncTailnetStatus() },
+                onOpenPeer: { [weak self] peer in await self?.openPeer(id: peer.id, fallbackTitle: peer.name) },
                 onPeersUpdated: { [weak self] found in
                     self?.peers = found
                     self?.discoveryMessage = AppLanguage.t("menu.noPeers")
@@ -685,7 +496,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             NSColor.black.setFill()
-            NSColor.black.setStroke()
             // Map official TailRemote icon geometry (combined bbox x:245.2..799, y:294.4..785)
             // cleanly into an 18x18pt monochrome menu bar template icon.
             let scale: CGFloat = 16.0 / 554.0
@@ -721,24 +531,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bezel.closeSubpath()
             ctx.addPath(bezel)
             ctx.fillPath()
-
-            // Minimalist smiling face inside screen
-            ctx.setLineCap(.round)
-            let eyes = CGMutablePath()
-            eyes.move(to: CGPoint(x: 374, y: 474))
-            eyes.addLine(to: CGPoint(x: 374, y: 482))
-            eyes.move(to: CGPoint(x: 634, y: 474))
-            eyes.addLine(to: CGPoint(x: 634, y: 482))
-            ctx.setLineWidth(38)
-            ctx.addPath(eyes)
-            ctx.strokePath()
-
-            let smile = CGMutablePath()
-            smile.move(to: CGPoint(x: 468, y: 506))
-            smile.addQuadCurve(to: CGPoint(x: 540, y: 506), control: CGPoint(x: 504, y: 548))
-            ctx.setLineWidth(28)
-            ctx.addPath(smile)
-            ctx.strokePath()
             ctx.restoreGState()
 
             // Angled pointer

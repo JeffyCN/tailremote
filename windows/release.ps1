@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('x64')][string]$Architecture='x64',
-    [string]$Version='2.0.0',
+    [string]$Version='1.2.1',
     [string]$Cache=(Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'),
     [string]$OutputDir=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'),
     [string]$SignThumbprint=$env:SIGN_THUMBPRINT,
@@ -206,7 +206,7 @@ public static class TailRemoteResEmbed {
         }
         $lzmaPath=Join-Path $stage 'payload.trl1'
         $lzmaScript = @'
-import hashlib, io, lzma, os, struct, sys, tarfile
+import io, lzma, os, struct, sys, tarfile
 
 bundle_dir, dst_path = sys.argv[1], sys.argv[2]
 base_dir = os.path.dirname(bundle_dir)
@@ -242,18 +242,16 @@ with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
 raw = tar_buf.getvalue()
 if not raw or len(raw) > 128 * 1024 * 1024:
     raise RuntimeError(f"Invalid payload.tar size: {len(raw)}")
-raw_sha256 = hashlib.sha256(raw).hexdigest()
 
-lc, lp, pb = 3, 0, 1
+lc, lp, pb = 3, 0, 2
 dict_size = 16 * 1024 * 1024
 filters = [
     {"id": lzma.FILTER_X86},
     {"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size},
 ]
 comp = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=filters)
-decomp = lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=filters)
-if hashlib.sha256(decomp).hexdigest() != raw_sha256 or decomp != raw:
-    raise RuntimeError("LZMA1+BCJ round-trip SHA-256 verification failed")
+if lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=filters) != raw:
+    raise RuntimeError("LZMA1+BCJ self-check failed")
 
 prop = lc + lp * 9 + pb * 45
 header = struct.pack("<4sBIQ", b"TRL1", prop, dict_size, len(raw))
@@ -299,7 +297,12 @@ with open(dst_path, "wb") as f:
     Write-Host ("  Installer (setup.exe): {0} B ({1:F1} KB)" -f $installerBytes, ($installerBytes / 1000.0))
     Write-Host ("  Budget (< 500 KB):     {0}" -f $budgetStatus)
     if ($installerBytes -ge $budgetLimit) {
-        Write-Host "::warning::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B soft guideline)."
+        if ($env:TAILREMOTE_ALLOW_OVER_500KB -eq '1') {
+            Write-Host "::warning::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B budget; allowed via TAILREMOTE_ALLOW_OVER_500KB=1)."
+        } else {
+            Write-Host "::error::Windows setup.exe is $installerBytes bytes (>= $budgetLimit B budget)."
+            exit 1
+        }
     }
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

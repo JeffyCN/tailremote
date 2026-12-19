@@ -38,7 +38,6 @@ extern float toggleAnim;
 extern bool userResized;
 extern LARGE_INTEGER animLastQpc, animQpcFreq;
 extern bool tsCopied, directCopied, tsAiCopied, dirAiCopied;
-extern bool hasFetched;
 extern std::optional<bool> pending;
 extern bool discovering, stalePeers;
 extern std::vector<Peer> peers;
@@ -110,36 +109,31 @@ void putScrollable(int id, int x, int y, int w, int ht);
 void layout();
 void fonts();
 void updateTooltipText(int target, const std::wstring &tipText);
+void applyLanguage();
+void syncShareTabVisibility();
 void apply(Snapshot next);
 
 // PanelActions.cpp
 std::wstring currentDirectShareUrl();
-std::wstring currentDirectQrUrl();
-void copyTextToClipboard(const std::wstring &text, UINT timerId = 0, UINT durationMs = 1600);
+void copyTextToClipboard(const std::wstring &text, int feedbackBtn = 0, UINT timerId = 0,
+                         tv::i18n::Key copiedKey = tv::i18n::Key::BtnCopied, UINT durationMs = 1600);
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
-                  UINT timerId);
+                  int feedbackBtn, UINT timerId);
 void copy();
 void pumpDirectToggleQueue();
 void toggleDirectOptimistic(bool next);
 void beginDiscovery(bool background = false);
 void showPeers(std::optional<std::vector<Peer>> &result, bool complete = true);
+void openLanguageMenu();
 bool openUrl(const std::wstring &url, bool appMode = false);
 
 // PanelDraw.cpp
 void paint();
-std::wstring formatOfflineSubtitle(const Peer &peer);
-bool peerIsControlling(const Peer &peer);
-std::wstring peerActionLabel(const Peer &peer);
-float peerActionButtonWidth(int rowWidthPx);
 bool peerRelayInfo(const Peer &peer, std::string &regionOut);
 std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut);
 RECT peerRelayLinkRect(size_t index);
 RECT peerNameRect(size_t index);
 void openTroubleshootingDocs();
-
-// PanelMessages.cpp
-LRESULT handlePanelTimer(HWND w, UINT_PTR timer);
-LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b);
 
 // PanelUia.cpp
 LRESULT handlePanelGetObject(HWND w, WPARAM a, LPARAM b);

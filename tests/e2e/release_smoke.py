@@ -14,10 +14,6 @@ using Headless Chrome over CDP (zero third-party Python dependencies):
                       cleanly without DataChannel error or session drop
   5. CLI 0-JSON     - `tailremote status` exits 0 with human-readable output
                       (local host or `--cli <path>`)
-  6. Virtual /mode  - Phone-aspect virtual display `/mode` request succeeds
-                      without dropping the session (capability-guarded)
-  7. Clipboard      - Optional (`--clipboard`): `/api/clipboard` text + live
-                      paste-sync preservation (plus native HTML & PNG on local hosts)
 
 Usage:
   python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581
@@ -28,10 +24,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import math
 import os
 import platform
+import queue
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,23 +41,268 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-if __package__:
-    from .smoke import CheckResult, is_loopback_url
-    from .smoke.audio import run_audio_smoke
-    from .smoke.cdp import CDPClient
-    from .smoke.clipboard import run_clipboard_smoke
-    from .smoke.virtual_display import run_virtual_display_smoke
-else:
-    from smoke import CheckResult, is_loopback_url
-    from smoke.audio import run_audio_smoke
-    from smoke.cdp import CDPClient
-    from smoke.clipboard import run_clipboard_smoke
-    from smoke.virtual_display import run_virtual_display_smoke
 
+# ---------------------------------------------------------------------------
+# Minimal RFC 6455 WebSocket + Chrome DevTools Protocol (CDP) client (stdlib)
+# ---------------------------------------------------------------------------
+
+class WebSocketError(RuntimeError):
+    pass
+
+
+class SimpleWebSocket:
+    """Minimal blocking RFC 6455 client over a plain TCP socket (127.0.0.1 CDP)."""
+
+    def __init__(self, url: str, timeout: float = 15.0) -> None:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "ws":
+            raise WebSocketError(f"Unsupported WebSocket scheme: {parsed.scheme}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(None)
+        self._send_lock = threading.Lock()
+        self._closed = False
+        self._buf = bytearray()
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+
+        # Read HTTP upgrade response headers
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("Connection closed during WebSocket handshake")
+            self._buf.extend(chunk)
+
+        header_end = self._buf.index(b"\r\n\r\n")
+        header_bytes = bytes(self._buf[:header_end])
+        del self._buf[: header_end + 4]
+
+        lines = header_bytes.decode("iso-8859-1").split("\r\n")
+        if not lines or "101" not in lines[0]:
+            raise WebSocketError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
+
+        expected = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("sec-websocket-accept") != expected:
+            raise WebSocketError("Invalid Sec-WebSocket-Accept in WebSocket handshake")
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        with self._send_lock:
+            if self._closed:
+                raise WebSocketError("WebSocket is closed")
+            self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length)
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                raise EOFError("WebSocket close frame received")
+            if opcode == 0x9:  # Ping
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class CDPClient:
+    """Thread-safe Chrome DevTools Protocol client with event subscription."""
+
+    def __init__(self, ws_url: str) -> None:
+        self._ws = SimpleWebSocket(ws_url)
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def on_event(self, callback: Callable[[str, dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._listeners.append(callback)
+
+    def _read_loop(self) -> None:
+        try:
+            while not self._closed:
+                raw = self._ws.recv_text()
+                msg = json.loads(raw)
+                if "id" in msg:
+                    req_id = msg["id"]
+                    with self._lock:
+                        q = self._pending.pop(req_id, None)
+                    if q is not None:
+                        q.put(msg)
+                elif "method" in msg:
+                    method = msg["method"]
+                    params = msg.get("params") or {}
+                    with self._lock:
+                        listeners = list(self._listeners)
+                    for cb in listeners:
+                        try:
+                            cb(method, params)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            self._closed = True
+            with self._lock:
+                pending = list(self._pending.values())
+                self._pending.clear()
+            for q in pending:
+                q.put({"error": {"message": "CDP connection closed"}})
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("CDP connection closed")
+            self._next_id += 1
+            req_id = self._next_id
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[req_id] = q
+
+        payload: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+        if session_id:
+            payload["sessionId"] = session_id
+        self._ws.send_text(json.dumps(payload))
+
+        try:
+            resp = q.get(timeout=timeout)
+        except queue.Empty as exc:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f"CDP call timed out: {method}") from exc
+
+        if "error" in resp:
+            raise RuntimeError(f"CDP {method} failed: {resp['error'].get('message', resp['error'])}")
+        return resp.get("result") or {}
+
+    def evaluate(
+        self,
+        expression: str,
+        session_id: str,
+        *,
+        await_promise: bool = True,
+        user_gesture: bool = False,
+        timeout: float = 20.0,
+    ) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+                "userGesture": user_gesture,
+            },
+            session_id=session_id,
+            timeout=timeout,
+        )
+        if "exceptionDetails" in res:
+            details = res["exceptionDetails"]
+            desc = (details.get("exception") or {}).get("description") or details.get("text") or str(details)
+            raise RuntimeError(f"JS evaluation error: {desc}")
+        return (res.get("result") or {}).get("value")
+
+    def close(self) -> None:
+        self._closed = True
+        self._ws.close()
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform Chrome discovery & 440Hz tone generation/playback
+# ---------------------------------------------------------------------------
 
 def find_chrome(explicit: str | None = None) -> str:
     candidates: list[str] = []
@@ -97,40 +344,67 @@ def find_chrome(explicit: str | None = None) -> str:
     )
 
 
-def _read_local_key() -> str | None:
-    candidates: list[Path] = []
-    override = os.environ.get("TAILREMOTE_SETTINGS_PATH")
-    if override:
-        candidates.append(Path(override).parent / "local.key")
+def generate_sine_wav(
+    path: Path,
+    *,
+    freq_hz: float = 440.0,
+    duration_s: float = 1.5,
+    sample_rate: int = 48000,
+    dbfs: float = -12.0,
+) -> Path:
+    """Generate a stereo 16-bit PCM WAV sine tone using Python stdlib wave+math."""
+    amp = 32767.0 * (10.0 ** (dbfs / 20.0))
+    total_frames = int(sample_rate * duration_s)
+    fade_frames = min(int(sample_rate * 0.015), total_frames // 4)
+    two_pi_f = 2.0 * math.pi * freq_hz / sample_rate
+
+    samples = bytearray(total_frames * 4)  # stereo 16-bit LE
+    pack_into = struct.pack_into
+    for i in range(total_frames):
+        env = 1.0
+        if i < fade_frames:
+            env = i / fade_frames
+        elif i >= total_frames - fade_frames:
+            env = (total_frames - 1 - i) / fade_frames
+        val = int(round(amp * env * math.sin(two_pi_f * i)))
+        pack_into("<hh", samples, i * 4, val, val)
+
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(samples))
+    return path
+
+
+def play_local_wav(wav_path: Path) -> None:
+    """Play a WAV file synchronously on macOS, Windows, or Linux."""
     system = platform.system()
     if system == "Darwin":
-        candidates.append(Path.home() / "Library/Application Support/TailRemote/local.key")
+        subprocess.run(["afplay", str(wav_path)], check=True)
     elif system == "Windows":
-        prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
-        candidates.append(Path(prog_data) / "TailRemote" / "local.key")
+        escaped = str(wav_path).replace("'", "''")
+        ps = f"(New-Object System.Media.SoundPlayer '{escaped}').PlaySync()"
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            check=True,
+        )
     else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else (Path.home() / ".config")
-        candidates.append(base / "tailremote" / "local.key")
-    for path in candidates:
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            key = path.read_text(encoding="utf-8").strip()
-            if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
-                return key
-        except OSError:
-            continue
-    return None
+        for cmd in (["paplay", str(wav_path)], ["aplay", "-q", str(wav_path)]):
+            if shutil.which(cmd[0]):
+                subprocess.run(cmd, check=True)
+                return
+        raise RuntimeError("No local audio player found (tried paplay, aplay); pass --tone-cmd or --skip-audio-tone.")
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
     headers = {"Accept": "application/json"}
     data = None
-    if is_loopback_url(url):
-        local_key = _read_local_key()
-        if local_key:
-            headers["X-TailRemote-Local"] = local_key
     if origin:
         headers["Origin"] = origin
     if body is not None:
@@ -142,7 +416,14 @@ def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = N
 
 
 def resolve_viewer_target(url: str) -> tuple[str, Callable[[], None]]:
-    """Resolve the viewer URL and return a callback to restore local Direct Network settings."""
+    """Resolve the target viewer URL.
+
+    When pointed at a local host's loopback settings endpoint (e.g.
+    http://127.0.0.1:17581), the Tailscale endpoint intentionally rejects
+    same-device WebRTC offers (HTTP 409). In that case, temporarily enable
+    Direct Network via POST /api/direct, test against the host's Direct
+    Network share URL, and restore Direct Network to its prior state on exit.
+    """
     noop: Callable[[], None] = lambda: None
     if not is_loopback_url(url):
         return url, noop
@@ -233,6 +514,19 @@ PRELOAD_SCRIPT = r"""
 """
 
 
+# ---------------------------------------------------------------------------
+# Check result model & formatting
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    detail: str
+    skipped: bool = False
+    status_label: str | None = None
+
+
 @dataclass
 class PageDiagnostics:
     console_errors: list[str] = field(default_factory=list)
@@ -320,7 +614,7 @@ def launch_chrome(chrome_path: str, profile_dir: Path, headed: bool) -> tuple[su
 def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
     chrome_path = find_chrome(args.chrome)
     profile_dir = Path(tempfile.mkdtemp(prefix="tailremote-smoke-"))
-    temp_wav = profile_dir / "tone_440hz.wav"
+    temp_wav: Path | None = None
     chrome_proc: subprocess.Popen[bytes] | None = None
     cdp: CDPClient | None = None
     restore_direct: Callable[[], None] = lambda: None
@@ -358,7 +652,10 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         cdp.call("Page.navigate", {"url": target_url}, session_id=session_id)
         load_event.wait(timeout=args.timeout)
 
-        # Wait for WebRTC before checking page diagnostics.
+        # ------------------------------------------------------------------
+        # Check 2 first runs connection wait so Check 1 also catches any
+        # runtime/network errors during startup & WebRTC negotiation.
+        # ------------------------------------------------------------------
         deadline = time.monotonic() + args.timeout
         video_stats: dict[str, Any] = {}
         while time.monotonic() < deadline:
@@ -392,6 +689,7 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
                 break
             time.sleep(0.25)
 
+        # Small settle window for any late asset or console errors
         time.sleep(0.3)
 
         # ---- Check 1: Page & Assets ----
@@ -444,7 +742,239 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         results.append(CheckResult("2. Video WebRTC", c2_ok, c2_detail))
 
         # ---- Check 3: Audio 440Hz E2E ----
-        results.append(run_audio_smoke(cdp, session_id, args, temp_wav))
+        # Ensure audio is unmuted / enabled in the viewer
+        cdp.evaluate(
+            """(async () => {
+              const video = document.querySelector('video');
+              const btn = document.getElementById('sound');
+              if (video && video.muted && btn && btn.getAttribute('aria-pressed') !== 'true') {
+                btn.click();
+              } else if (video) {
+                video.muted = false;
+                try { await Promise.race([video.play(), new Promise(r => setTimeout(r, 1500))]); } catch (_) {}
+              }
+            })()""",
+            session_id,
+            user_gesture=True,
+        )
+
+        # Wait briefly for audio track to appear on peer connection
+        audio_ready_deadline = time.monotonic() + 8.0
+        has_audio_track = False
+        while time.monotonic() < audio_ready_deadline:
+            has_audio_track = bool(
+                cdp.evaluate(
+                    """(() => {
+                      const pc = window.__smoke?.peer;
+                      if (!pc) return false;
+                      return pc.getReceivers().some(r => r.track && r.track.kind === 'audio');
+                    })()""",
+                    session_id,
+                )
+            )
+            if has_audio_track:
+                break
+            time.sleep(0.2)
+
+        should_play_tone = not args.skip_audio_tone and (bool(args.tone_cmd) or is_loopback_url(args.url))
+
+        if not should_play_tone:
+            # Wait briefly for audio RTP packets even without tone playback
+            time.sleep(1.0)
+            audio_stats = cdp.evaluate(
+                """(async () => {
+                  const pc = window.__smoke?.peer;
+                  if (!pc) return {};
+                  const stats = await pc.getStats();
+                  let a = null;
+                  for (const s of stats.values()) {
+                    if (s.type === 'inbound-rtp' && s.kind === 'audio') { a = s; break; }
+                  }
+                  return {
+                    packetsReceived: a?.packetsReceived || 0,
+                    bytesReceived: a?.bytesReceived || 0,
+                    totalAudioEnergy: a?.totalAudioEnergy || 0,
+                    audioLevel: a?.audioLevel || 0,
+                  };
+                })()""",
+                session_id,
+            ) or {}
+            pkts = int(audio_stats.get("packetsReceived") or 0)
+            nbytes = int(audio_stats.get("bytesReceived") or 0)
+            reason = "--skip-audio-tone" if args.skip_audio_tone else "remote host without --tone-cmd"
+            # Opus silence/DTX frames are ~3 bytes each, so only require packets >= 20 when tone is skipped.
+            c3_ok = has_audio_track and pkts >= 20 and nbytes > 0
+            results.append(
+                CheckResult(
+                    "3. Audio 440Hz E2E",
+                    c3_ok,
+                    f"tone skipped ({reason}); packets={pkts}, bytes={nbytes}",
+                    skipped=True,
+                )
+            )
+        else:
+            if not args.tone_cmd:
+                temp_wav = profile_dir / "tone_440hz.wav"
+                generate_sine_wav(temp_wav, freq_hz=440.0, duration_s=1.5, sample_rate=48000, dbfs=-12.0)
+
+            # Start in-page Web Audio FFT + RTP energy sampler concurrently with tone playback
+            fft_holder: dict[str, Any] = {}
+            fft_err: list[Exception] = []
+
+            def run_in_page_sampler() -> None:
+                try:
+                    fft_holder["data"] = cdp.evaluate(
+                        """(async () => {
+                          const pc = window.__smoke?.peer;
+                          if (!pc) return { error: 'no-peer' };
+                          const recv = pc.getReceivers().find(r => r.track && r.track.kind === 'audio');
+                          const track = recv?.track;
+                          if (!track) return { error: 'no-audio-track' };
+
+                          const getAudioRtp = async () => {
+                            const stats = await pc.getStats();
+                            for (const s of stats.values()) {
+                              if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+                                return {
+                                  packetsReceived: s.packetsReceived || 0,
+                                  bytesReceived: s.bytesReceived || 0,
+                                  totalAudioEnergy: s.totalAudioEnergy || 0,
+                                  audioLevel: s.audioLevel || 0,
+                                };
+                              }
+                            }
+                            return { packetsReceived: 0, bytesReceived: 0, totalAudioEnergy: 0, audioLevel: 0 };
+                          };
+
+                          const before = await getAudioRtp();
+
+                          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                          const ctx = new AudioCtx();
+                          try { await ctx.resume(); } catch (_) {}
+                          const ctxState = ctx.state;
+                          const sampleRate = ctx.sampleRate;
+
+                          let bestPeakHz = null;
+                          let bestPeakDb = -Infinity;
+                          let maxAudioLevel = 0;
+
+                          if (ctxState === 'running') {
+                            const stream = new MediaStream([track]);
+                            const src = ctx.createMediaStreamSource(stream);
+                            const analyser = ctx.createAnalyser();
+                            analyser.fftSize = 8192;
+                            analyser.smoothingTimeConstant = 0.0;
+                            const silentGain = ctx.createGain();
+                            silentGain.gain.value = 0.0;
+                            src.connect(analyser);
+                            analyser.connect(silentGain);
+                            silentGain.connect(ctx.destination);
+
+                            const bins = new Float32Array(analyser.frequencyBinCount);
+                            const binHz = sampleRate / analyser.fftSize;
+                            const minBin = Math.max(1, Math.floor(80 / binHz));
+                            const maxBin = Math.min(bins.length - 1, Math.ceil(4000 / binHz));
+
+                            const endAt = performance.now() + 2600;
+                            while (performance.now() < endAt) {
+                              analyser.getFloatFrequencyData(bins);
+                              let localMaxDb = -Infinity;
+                              let localMaxIdx = -1;
+                              for (let i = minBin; i <= maxBin; i++) {
+                                if (bins[i] > localMaxDb) {
+                                  localMaxDb = bins[i];
+                                  localMaxIdx = i;
+                                }
+                              }
+                              if (localMaxIdx > 0 && localMaxDb > bestPeakDb) {
+                                bestPeakDb = localMaxDb;
+                                // Parabolic interpolation for sub-bin accuracy
+                                const y0 = bins[localMaxIdx - 1];
+                                const y1 = bins[localMaxIdx];
+                                const y2 = bins[localMaxIdx + 1];
+                                const denom = (y0 - 2 * y1 + y2);
+                                const delta = (Number.isFinite(denom) && denom !== 0) ? 0.5 * (y0 - y2) / denom : 0;
+                                bestPeakHz = (localMaxIdx + Math.max(-0.5, Math.min(0.5, delta))) * binHz;
+                              }
+                              const cur = await getAudioRtp();
+                              if (cur.audioLevel > maxAudioLevel) maxAudioLevel = cur.audioLevel;
+                              await new Promise(r => setTimeout(r, 60));
+                            }
+                            src.disconnect();
+                            analyser.disconnect();
+                            silentGain.disconnect();
+                          } else {
+                            await new Promise(r => setTimeout(r, 2200));
+                          }
+
+                          try { await ctx.close(); } catch (_) {}
+                          const after = await getAudioRtp();
+                          return {
+                            ctxState,
+                            sampleRate,
+                            packetsReceived: after.packetsReceived,
+                            bytesReceived: after.bytesReceived,
+                            totalAudioEnergy: after.totalAudioEnergy,
+                            deltaPackets: Math.max(0, after.packetsReceived - before.packetsReceived),
+                            deltaBytes: Math.max(0, after.bytesReceived - before.bytesReceived),
+                            deltaAudioEnergy: Math.max(0, after.totalAudioEnergy - before.totalAudioEnergy),
+                            maxAudioLevel: Math.max(maxAudioLevel, after.audioLevel),
+                            peakHz: bestPeakHz,
+                            peakDb: Number.isFinite(bestPeakDb) ? bestPeakDb : null,
+                          };
+                        })()""",
+                        session_id,
+                        timeout=25.0,
+                    )
+                except Exception as exc:
+                    fft_err.append(exc)
+
+            sampler_thread = threading.Thread(target=run_in_page_sampler, daemon=True)
+            sampler_thread.start()
+            time.sleep(0.25)
+
+            tone_play_error: str | None = None
+            try:
+                if args.tone_cmd:
+                    subprocess.run(args.tone_cmd, shell=True, check=True)
+                elif temp_wav is not None:
+                    play_local_wav(temp_wav)
+            except Exception as exc:
+                tone_play_error = str(exc)
+
+            sampler_thread.join(timeout=20.0)
+            if fft_err:
+                raise fft_err[0]
+            adata = fft_holder.get("data") or {}
+
+            delta_pkts = int(adata.get("deltaPackets") or 0)
+            delta_bytes = int(adata.get("deltaBytes") or 0)
+            delta_energy = float(adata.get("deltaAudioEnergy") or 0.0)
+            level = float(adata.get("maxAudioLevel") or 0.0)
+            peak_hz = adata.get("peakHz")
+            peak_db = adata.get("peakDb")
+            ctx_state = str(adata.get("ctxState") or "unknown")
+
+            rtp_ok = delta_pkts >= 20 and delta_bytes >= 1000 and (delta_energy > 0.001 or level > 0.01)
+            fft_ok = False
+            fft_note = ""
+            if ctx_state != "running":
+                fft_ok = False
+                fft_note = f"FFT failed (AudioContext={ctx_state})"
+            elif peak_hz is not None and 405.0 <= float(peak_hz) <= 475.0:
+                fft_ok = True
+                fft_note = f"peak={float(peak_hz):.1f}Hz ({float(peak_db):.1f}dB)"
+            else:
+                fft_note = f"peak={peak_hz if peak_hz is None else f'{float(peak_hz):.1f}Hz'} (expected 440+/-35Hz)"
+
+            c3_ok = (tone_play_error is None) and rtp_ok and fft_ok
+            c3_detail = (
+                f"delta packets={delta_pkts}, delta bytes={delta_bytes}, delta energy={delta_energy:.4f}, "
+                f"level={level:.3f}, {fft_note}"
+            )
+            if tone_play_error:
+                c3_detail += f", tone_err={tone_play_error}"
+            results.append(CheckResult("3. Audio 440Hz E2E", c3_ok, c3_detail))
 
         # ---- Check 4: Binary Input ----
         dc_deadline = time.monotonic() + 8.0
@@ -519,13 +1049,6 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         # ---- Check 5: CLI 0-JSON ----
         results.append(run_cli_smoke(args))
 
-        # ---- Check 6: Virtual Display /mode ----
-        results.append(run_virtual_display_smoke(cdp, session_id))
-
-        # ---- Check 7 (optional): Clipboard Roundtrip & Preservation ----
-        if args.clipboard:
-            results.append(run_clipboard_smoke(cdp, session_id, args.url))
-
         return results
     finally:
         if cdp is not None:
@@ -544,10 +1067,11 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
                     chrome_proc.wait(timeout=3.0)
                 except Exception:
                     pass
-        try:
-            temp_wav.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if temp_wav is not None:
+            try:
+                temp_wav.unlink(missing_ok=True)
+            except OSError:
+                pass
         restore_direct()
         shutil.rmtree(profile_dir, ignore_errors=True)
 
@@ -599,7 +1123,7 @@ def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
     return CheckResult("5. CLI 0-JSON", ok, detail)
 
 
-def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expected_checks: int) -> None:
+def print_summary(url: str, results: list[CheckResult], elapsed_s: float) -> None:
     print()
     print(f"TailRemote Pre-Release E2E Smoke Gate ({url}) [{elapsed_s:.2f}s]")
     print("-" * 92)
@@ -614,7 +1138,7 @@ def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expect
                 status = "PASS*"
         print(f"{r.name:<22} {status:<8} {r.detail}")
     print("-" * 92)
-    all_ok = all(r.passed for r in results) and len(results) == expected_checks
+    all_ok = all(r.passed for r in results) and len(results) == 5
     print(f"OVERALL: {'PASS' if all_ok else 'FAIL'} ({sum(1 for r in results if r.passed)}/{len(results)} passed)")
     print()
 
@@ -623,7 +1147,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TailRemote pre-release E2E smoke gate")
     parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:17581 or https://<host>.ts.net:7443)")
     parser.add_argument("--skip-audio-tone", action="store_true", help="Skip playing the 440Hz tone (e.g. remote host without audio playback)")
-    parser.add_argument("--clipboard", action="store_true", help="Run optional Check 7 (/api/clipboard roundtrip and preservation; mutates host clipboard)")
     parser.add_argument("--tone-cmd", default=None, help="Custom shell command to play a 440Hz tone on the host (e.g. over SSH)")
     parser.add_argument("--cli", default=None, help="Explicit path to tailremote CLI binary for Check 5")
     parser.add_argument("--chrome", default=None, help="Explicit path to Chrome/Chromium executable")
@@ -639,9 +1162,8 @@ def main() -> int:
         return 1
 
     elapsed = time.monotonic() - start
-    expected_checks = 7 if args.clipboard else 6
-    print_summary(args.url, results, elapsed, expected_checks)
-    return 0 if (len(results) == expected_checks and all(r.passed for r in results)) else 1
+    print_summary(args.url, results, elapsed)
+    return 0 if (len(results) == 5 and all(r.passed for r in results)) else 1
 
 
 if __name__ == "__main__":

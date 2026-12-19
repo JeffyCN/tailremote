@@ -2,12 +2,11 @@
 import Foundation
 import PackageDescription
 
-let skipWebRTC = ProcessInfo.processInfo.environment["TAILREMOTE_SKIP_WEBRTC"] == "1"
 let localWebRTCPath = ProcessInfo.processInfo.environment["TAILREMOTE_WEBRTC_LOCAL_PATH"]
 
 var packageDeps: [Package.Dependency] = []
 var packageTargets: [Target] = []
-let webrtcDep: Target.Dependency?
+let webrtcDep: Target.Dependency
 
 func resolveBinaryTargetPath(_ rawPath: String) -> String {
     guard rawPath.hasPrefix("/") else { return rawPath }
@@ -22,9 +21,7 @@ func resolveBinaryTargetPath(_ rawPath: String) -> String {
     return (up + down).joined(separator: "/")
 }
 
-if skipWebRTC {
-    webrtcDep = nil
-} else if let localWebRTCPath, !localWebRTCPath.isEmpty {
+if let localWebRTCPath, !localWebRTCPath.isEmpty {
     packageTargets.append(.binaryTarget(name: "WebRTC", path: resolveBinaryTargetPath(localWebRTCPath)))
     webrtcDep = "WebRTC"
 } else {
@@ -98,17 +95,12 @@ packageTargets.append(contentsOf: [
             .linkedFramework("CoreFoundation")
         ]
     ),
+    .target(name: "RTCAudioDeviceSupport", dependencies: [webrtcDep]),
     .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
     .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
-    .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
+    .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"]),
+    .testTarget(name: "MediaTransportTests", dependencies: ["TailRemote", "RTCAudioDeviceSupport", webrtcDep])
 ])
-
-if let webrtcDep {
-    packageTargets.append(contentsOf: [
-        .target(name: "RTCAudioDeviceSupport", dependencies: [webrtcDep]),
-        .testTarget(name: "MediaTransportTests", dependencies: ["TailRemote", "RTCAudioDeviceSupport", webrtcDep])
-    ])
-}
 
 let package = Package(
     name: "TailRemote",

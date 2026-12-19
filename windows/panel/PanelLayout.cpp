@@ -3,8 +3,6 @@
 namespace panel_ui {
 
 void invalidateControl(int id) {
-    if (!window || id < 0 || id >= int(controls.size()))
-        return;
     InvalidateRect(window, &controls[id].rect, FALSE);
 }
 
@@ -60,8 +58,6 @@ std::wstring getText(HWND h) {
 }
 
 ShareTab loadShareTab() {
-    if (panel::isIsolated())
-        return ShareTab::Tailscale;
     wchar_t buf[32]{};
     DWORD sz = sizeof buf;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", RRF_RT_REG_SZ, nullptr, buf, &sz) ==
@@ -72,8 +68,6 @@ ShareTab loadShareTab() {
 }
 
 void saveShareTab(ShareTab tab) {
-    if (panel::isIsolated())
-        return;
     const wchar_t *val = tab == ShareTab::Direct ? L"direct" : L"tailscale";
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", REG_SZ, val,
                     DWORD((wcslen(val) + 1) * sizeof(wchar_t)));
@@ -99,7 +93,7 @@ float desiredCardHeight() {
         return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
     }
     if (model.directEnabled)
-        return model.directError.empty() ? 182.0f : 224.0f;
+        return model.directError.empty() ? 162.0f : 200.0f;
     return model.directError.empty() ? 72.0f : 114.0f;
 }
 
@@ -188,13 +182,15 @@ void layout() {
     height = std::max(380, MulDiv(r.bottom, 9600, dpi * textScale));
     scrollY = std::clamp(scrollY, 0, maxContentScroll());
 
-    // Fixed header: Left status | Center segmented Tailscale/LAN tabs | Right minimize & close
+    // Fixed header: Left globe + status | Center segmented Tailscale/LAN tabs | Right minimize & close
     constexpr int kSegW = 178, kSegH = 26;
-    constexpr int statusX = 16;
+    constexpr int kLangX = 14, kLangW = 26, kLangGap = 4;
     int segX = (width - kSegW) / 2;
+    int statusX = kLangX + kLangW + kLangGap;
     float stateTw = measureTextWidth(controls[StatusLabel].text, fmtSemiBold.Get()) / (float(dpi * textScale) / 9600.0f);
     int maxStateW = std::max(68, segX - statusX - 10);
     int statePillW = std::clamp(int(std::ceil(stateTw)) + 34, 68, std::min(compact() ? 104 : 124, maxStateW));
+    put(LangMenu, kLangX, 12, kLangW, 25);
     put(StatusLabel, statusX, 12, statePillW, 25);
     put(TabTailscale, segX + 2, 13, 86, kSegH - 4);
     put(TabDirect, segX + 90, 13, 86, kSegH - 4);
@@ -204,13 +200,13 @@ void layout() {
     // Scrollable middle content (Share This PC + My Devices)
     putScrollable(SectionLabel, 22, 54, width - 44, 20);
 
-    // Tailscale card controls (card x = 20..width-20, h = 120; QR = 88x88 with exact 16dip top/bottom/right)
+    // Tailscale card controls
     int cardTop = 82;
-    int textWidth = width - ((!model.url.empty() && !compact()) ? 226 : 124);
+    int textWidth = width - ((!model.url.empty() && !compact()) ? 224 : 124);
     putScrollable(HostLabel, 88, cardTop + 14, textWidth, 21);
     putScrollable(HintLabel, 88, cardTop + 36, textWidth, 18);
     putScrollable(Copy, 36, cardTop + 69, 116, 34);
-    putScrollable(QR, width - 36 - 88, cardTop + 16, 88, 88);
+    putScrollable(QR, width - 122, cardTop + 17, 86, 86);
     {
         float scaleF = float(dpi * textScale) / 9600.0f;
         int consoleW = std::clamp(
@@ -227,7 +223,7 @@ void layout() {
     float dirTitleW = std::min(float(width - 190), measureTextWidth(controls[DirectTitle].text, fmtHost.Get()) /
                                                        (float(dpi * textScale) / 9600.0f) + 6.0f);
     int dirTitleDip = std::max(40, int(std::ceil(dirTitleW)));
-    const int dirErrShift = model.directError.empty() ? 0 : 42;
+    const int dirErrShift = model.directError.empty() ? 0 : 38;
     putScrollable(DirectTitle, 36, cardTop + 14, dirTitleDip, 21);
     putScrollable(DirPortPill, 36 + dirTitleDip + 6, cardTop + 14, 58, 20);
     putScrollable(DirToggle, width - 36 - 38, cardTop + 22, 38, 22);
@@ -239,19 +235,19 @@ void layout() {
             std::max(116, width - 72));
         putScrollable(DirCopyAiBtn, 36, cardTop + 68, dirAiW, 30);
     }
-    putScrollable(DirAddrCombo, 36, cardTop + 88 + dirErrShift, std::min(220, width - 170), 28);
-    putScrollable(NoInterface, 36, cardTop + 92 + dirErrShift, std::min(260, width - 160), 20);
-    putScrollable(DirCopyBtn, 36, cardTop + 127 + dirErrShift, 116, 30);
-    putScrollable(DirResetBtn, 160, cardTop + 127 + dirErrShift, 34, 30);
-    putScrollable(DirQrBtn, width - 36 - 88, cardTop + 78 + dirErrShift, 88, 88);
+    putScrollable(DirAddrCombo, 36, cardTop + 73 + dirErrShift, std::min(220, width - 170), 28);
+    putScrollable(NoInterface, 36, cardTop + 77 + dirErrShift, std::min(260, width - 160), 20);
+    putScrollable(DirCopyBtn, 36, cardTop + 112 + dirErrShift, 116, 30);
+    putScrollable(DirResetBtn, 160, cardTop + 112 + dirErrShift, 34, 30);
+    putScrollable(DirQrBtn, width - 36 - 86, cardTop + 67 + dirErrShift, 86, 86);
 
     layoutDevices();
 
-    // Fixed footer: measure checkbox widths dynamically for right alignment.
+    // Fixed footer -- measure checkbox widths dynamically so CJK and English both sit right-aligned with crisp 16dip gap
     float scaleF = float(dpi * textScale) / 9600.0f;
-    int loginW = std::clamp(int(std::ceil(measureTextWidth(controls[Login].text, fmtRegular.Get()) / scaleF)) + 23, 68, 150);
+    int loginW = std::clamp(int(std::ceil(measureTextWidth(controls[Login].text, fmtRegular.Get()) / scaleF)) + 26, 68, 150);
     int unlockW =
-        std::clamp(int(std::ceil(measureTextWidth(controls[RemoteUnlock].text, fmtRegular.Get()) / scaleF)) + 23, 68, 150);
+        std::clamp(int(std::ceil(measureTextWidth(controls[RemoteUnlock].text, fmtRegular.Get()) / scaleF)) + 26, 68, 150);
     int gap = 16;
     int loginX = width - 20 - loginW;
     int unlockX = loginX - gap - unlockW;
@@ -284,39 +280,71 @@ void fonts() {
     initThemeFonts();
 }
 
-namespace {
-struct RenderCache {
-    bool initialized = false;
-    std::string language;
-    std::wstring tailscaleQrUrl;
-    ShareTab shareTab = ShareTab::Tailscale;
-    bool tsActive = false;
-    bool dirActive = false;
-    bool directError = false;
-    bool directEnabled = false;
-    bool errHint = false;
-    bool httpsReq = false;
-    bool tsUnexpected = false;
-    bool footerIcon = false;
-    std::string updateState;
-    double updateProgress = 0.0;
-    std::wstring footerTooltip;
-    bool login = false;
-    bool remoteUnlock = false;
-    bool fastPoll = false;
-    size_t peerCount = 0;
-    bool tsAiCopied = false;
-    bool dirAiCopied = false;
-};
-RenderCache renderCache{};
-} // namespace
+void syncDirectControls() {
+    static bool prevDirectErrorState = false;
+    static bool prevDirectEnabled = false;
+    const bool showDirect = (shareTab == ShareTab::Direct);
+    const bool showExpanded = showDirect && model.directEnabled;
 
-void resetRenderCache() {
-    renderCache = {};
+    set(DirectTitle, T(tv::i18n::Key::DirectCardTitle));
+    set(DirPortPill, L":" + std::to_wstring(model.directPort));
+    const bool hasDirectErr = !model.directError.empty();
+    std::wstring sub = hasDirectErr        ? T(tv::i18n::Key::AiDirectFailed)
+                     : model.directEnabled ? T(tv::i18n::Key::DirectSubtitleActive)
+                                           : T(tv::i18n::Key::DirectSubtitleInactive);
+    set(DirectSubtitle, sub);
+    if (!dirAiCopied)
+        set(DirCopyAiBtn, T(tv::i18n::Key::AiCopyBtn));
+    if (hasDirectErr != prevDirectErrorState) {
+        prevDirectErrorState = hasDirectErr;
+        invalidateControl(DirectSubtitle);
+        layout();
+    }
+    set(NoInterface, T(tv::i18n::Key::DirectStatusNoInterface));
+
+    if (!model.directAddresses.empty()) {
+        directAddrIndex = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
+        set(DirAddrCombo, model.directAddresses[directAddrIndex].label);
+    } else {
+        set(DirAddrCombo, L"");
+    }
+
+    auto share = model.directEnabled ? currentDirectShareUrl() : L"";
+    if (directQrText != share) {
+        directQrText = share;
+        directQr.reset();
+        if (!share.empty()) {
+            directQr = QrCode::encodeText(utf8(share).c_str());
+        }
+        invalidateControl(DirQrBtn);
+    }
+
+    showIfChanged(DirectTitle, showDirect);
+    showIfChanged(DirectSubtitle, showDirect);
+    showIfChanged(DirToggle, showDirect);
+    showIfChanged(DirCopyAiBtn, showDirect && hasDirectErr);
+    showIfChanged(DirPortPill, showExpanded);
+    showIfChanged(DirAddrCombo, showExpanded && !model.directAddresses.empty());
+    showIfChanged(NoInterface, showExpanded && model.directAddresses.empty());
+    showIfChanged(DirCopyBtn, showExpanded);
+    showIfChanged(DirResetBtn, showExpanded);
+    showIfChanged(DirQrBtn, showExpanded && directQr.has_value());
+
+    enableIfChanged(DirToggle, model.reachable);
+    enableIfChanged(DirCopyAiBtn, showDirect && hasDirectErr);
+    enableIfChanged(DirPortPill, model.reachable);
+    enableIfChanged(DirCopyBtn, showExpanded && !share.empty());
+    enableIfChanged(DirResetBtn, showExpanded && model.reachable);
+    enableIfChanged(DirQrBtn, showExpanded && directQr.has_value());
+
+    if (model.directEnabled != prevDirectEnabled) {
+        prevDirectEnabled = model.directEnabled;
+        invalidateControl(DirToggle);
+    }
 }
 
 void updateTooltipText(int target, const std::wstring &tipText) {
-    if (!tooltipHwnd || !window || !target)
+    if (!tooltipHwnd || !target)
         return;
     std::wstring copy = tipText;
     TOOLINFOW ti{sizeof ti};
@@ -326,49 +354,143 @@ void updateTooltipText(int target, const std::wstring &tipText) {
     SendMessageW(tooltipHwnd, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
 }
 
-void render(bool forceLayout) {
-    if (!window || !IsWindow(window))
+void applyLanguage() {
+    appliedLanguage = model.language;
+    if (!window)
         return;
-
-    auto &c = renderCache;
-    bool needLayout = forceLayout || !c.initialized;
-    bool needHeaderRedraw = false;
-
-    if (!c.initialized || c.language != model.language) {
-        c.language = model.language;
-        appliedLanguage = model.language;
-        fonts();
-        set(SectionLabel, T(tv::i18n::Key::SectionShareThisPc));
-        set(TsOpenConsole, T(tv::i18n::Key::TailscaleOpenConsole));
-        set(PeersTitle, T(tv::i18n::Key::SectionMyDevices));
-        set(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockLabel));
-        set(Login, T(tv::i18n::Key::LaunchAtLoginLabel));
-        set(NoInterface, T(tv::i18n::Key::DirectStatusNoInterface));
-        updateTooltipText(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockTooltip));
-        updateTooltipText(DirPortPill, T(tv::i18n::Key::DirectPortTooltip));
-        updateTooltipText(DirResetBtn, T(tv::i18n::Key::DirectRotateTooltip));
-        needLayout = true;
+    fonts();
+    set(SectionLabel, T(tv::i18n::Key::SectionShareThisPc));
+    set(Copy, T(tv::i18n::Key::BtnCopyLink));
+    set(TsOpenConsole, T(tv::i18n::Key::TailscaleOpenConsole));
+    set(TsCopyAiBtn, T(tsAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
+    set(DirCopyAiBtn, T(dirAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
+    set(DirCopyBtn, T(tv::i18n::Key::BtnCopyLink));
+    set(PeersTitle, T(tv::i18n::Key::SectionMyDevices));
+    set(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockLabel));
+    set(Login, T(tv::i18n::Key::LaunchAtLoginLabel));
+    invalidateControl(LangMenu);
+    updateTooltipText(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockTooltip));
+    updateTooltipText(DirPortPill, T(tv::i18n::Key::DirectPortTooltip));
+    updateTooltipText(DirResetBtn, T(tv::i18n::Key::DirectRotateTooltip));
+    updateTooltipText(FooterVersion, T(tv::i18n::Key::UpdateCheckMenu));
+    syncDirectControls();
+    if (peers.empty()) {
+        set(EmptyLabel, T(stalePeers ? tv::i18n::Key::DevicesLoadFailed : tv::i18n::Key::DevicesEmpty));
     }
+    layout();
+}
 
-    const bool urlChanged = !c.initialized || c.tailscaleQrUrl != model.url;
+void syncShareTabVisibility() {
+    static bool initialized = false;
+    static ShareTab prevTab = ShareTab::Tailscale;
+    static bool prevTsActive = false;
+    static bool prevDirActive = false;
+
+    const bool showTs = (shareTab == ShareTab::Tailscale);
+    const bool showTsConsole = showTs && isTailscaleHttpsRequired();
+    const bool showTsAi = showTs && isTailscaleUnexpectedError();
+    showIfChanged(HostLabel, showTs);
+    showIfChanged(HintLabel, showTs);
+    showIfChanged(Copy, showTs && !model.url.empty());
+    showIfChanged(QR, showTs && !model.url.empty() && !compact() && qr.has_value());
+    enableIfChanged(Copy, !model.url.empty());
+    enableIfChanged(QR, !model.url.empty());
+    showIfChanged(TsOpenConsole, showTsConsole);
+    enableIfChanged(TsOpenConsole, showTsConsole);
+    showIfChanged(TsCopyAiBtn, showTsAi);
+    enableIfChanged(TsCopyAiBtn, showTsAi);
+    if (!tsAiCopied)
+        set(TsCopyAiBtn, T(tv::i18n::Key::AiCopyBtn));
+    syncDirectControls();
+
+    const bool tsActive = !model.url.empty() && model.networkError.empty();
+    const bool dirActive = model.directEnabled && model.directError.empty();
+    if (!initialized || shareTab != prevTab || tsActive != prevTsActive)
+        invalidateControl(TabTailscale);
+    if (!initialized || shareTab != prevTab || dirActive != prevDirActive)
+        invalidateControl(TabDirect);
+    initialized = true;
+    prevTab = shareTab;
+    prevTsActive = tsActive;
+    prevDirActive = dirActive;
+}
+
+void apply(Snapshot next) {
+    if (directToggleInFlight || desiredDirectEnabled.has_value()) {
+        next.directEnabled = desiredDirectEnabled.value_or(model.directEnabled);
+    }
+    const bool langChanged = appliedLanguage != next.language;
+    const bool urlChanged = model.url != next.url;
+    const bool tsWentOffline = !model.url.empty() && next.url.empty();
+    const bool tsCameOnline = model.url.empty() && !next.url.empty();
     if (urlChanged) {
-        if (c.initialized && tsCopied) {
-            tsCopied = false;
-            KillTimer(window, 2);
-        }
-        c.tailscaleQrUrl = model.url;
+        set(Copy, tv::i18n::tr(next.language, tv::i18n::Key::BtnCopyLink));
         qr.reset();
-        if (!model.url.empty())
-            qr = QrCode::encodeText(utf8(model.url).c_str());
+        if (!next.url.empty())
+            qr = QrCode::encodeText(utf8(next.url).c_str());
         invalidateControl(QR);
-        needLayout = true;
     }
-
+    const bool prevFooterIcon = dialogs.updateApplyBusy || model.updateState != "idle";
+    const std::string prevUpdateState = model.updateState;
+    const double prevUpdateProgress = model.updateProgress;
+    if (next.reachable) {
+        // Host is the single source of truth for update state while reachable.
+        if (next.updateState == "idle" && !dialogs.updateApplyBusy) {
+            dialogs.activeUpdateInfo.reset();
+        }
+        if (dialogs.updateApplyBusy && next.updateState == "idle") {
+            next.updateState = model.updateState;
+            next.updateProgress = model.updateProgress;
+            next.updateAvailable = model.updateAvailable;
+            next.updateCurrent = model.updateCurrent;
+        }
+        if (!next.updateAvailable.empty()) {
+            dialogs.activeUpdateCurrentVer = next.updateCurrent.empty() ? tv::updater::currentVersion() : next.updateCurrent;
+        }
+    } else if (dialogs.activeUpdateInfo && next.updateState == "idle" && !dialogs.updateApplyBusy) {
+        next.updateState = "available";
+        next.updateAvailable = dialogs.activeUpdateInfo->version;
+        next.updateCurrent = dialogs.activeUpdateCurrentVer;
+    }
+    const bool prevHttpsReq = isTailscaleHttpsRequired();
+    const bool prevTsUnexpected = isTailscaleUnexpectedError();
+    const bool prevErrHint = model.url.empty() && !model.networkError.empty();
+    const bool prevLogin = model.login;
+    const bool prevRemoteUnlock = model.remoteUnlock;
+    model = std::move(next);
+    const bool nextFooterIcon = dialogs.updateApplyBusy || model.updateState != "idle";
+    if (nextFooterIcon != prevFooterIcon || urlChanged || isTailscaleHttpsRequired() != prevHttpsReq ||
+        isTailscaleUnexpectedError() != prevTsUnexpected) {
+        layout();
+    } else if (model.updateState != prevUpdateState || std::fabs(model.updateProgress - prevUpdateProgress) > 0.005) {
+        invalidateControl(FooterVersion);
+    }
+    if (model.updateState == "verifying" || model.updateState == "installing") {
+        SetTimer(window, 8, 30, nullptr);
+    } else {
+        KillTimer(window, 8);
+    }
+    if (model.updateState == "available" || model.updateState == "error") {
+        std::wstring ver = tv::i18n::toWide(model.updateAvailable.empty() && dialogs.activeUpdateInfo
+                                                ? dialogs.activeUpdateInfo->version
+                                                : model.updateAvailable);
+        std::wstring tip = T(tv::i18n::Key::UpdateAvailableTitle);
+        if (!ver.empty()) tip += L" (v" + ver + L")";
+        updateTooltipText(FooterVersion, tip);
+    } else if (model.updateState == "downloading") {
+        updateTooltipText(FooterVersion, T(tv::i18n::Key::UpdateDownloading));
+    } else if (model.updateState == "verifying") {
+        updateTooltipText(FooterVersion, T(tv::i18n::Key::UpdateVerifying));
+    } else if (model.updateState == "installing") {
+        updateTooltipText(FooterVersion, T(tv::i18n::Key::UpdateInstalling));
+    } else {
+        updateTooltipText(FooterVersion, T(tv::i18n::Key::UpdateCheckMenu));
+    }
+    if (langChanged)
+        applyLanguage();
     set(HostLabel, model.name.empty() ? T(tv::i18n::Key::ThisPc) : model.name);
     std::wstring hintText;
-    if (!hasFetched)
-        hintText = T(tv::i18n::Key::HintStartingHost);
-    else if (!model.reachable)
+    if (!model.reachable)
         hintText = T(tv::i18n::Key::HintWaitingHost);
     else if (!model.url.empty() && !model.displays)
         hintText = T(tv::i18n::Key::HintConnectDisplay);
@@ -383,238 +505,36 @@ void render(bool forceLayout) {
     else
         hintText = T(tv::i18n::Key::HintConnectingTailscale);
     set(HintLabel, hintText);
-
-    const bool nextErrHint = model.url.empty() && !model.networkError.empty();
-    if (nextErrHint != c.errHint) {
-        c.errHint = nextErrHint;
+    if ((model.url.empty() && !model.networkError.empty()) != prevErrHint)
         invalidateControl(HintLabel);
-    }
-
-    set(Copy, T(tsCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::BtnCopyLink));
-    set(TsCopyAiBtn, T(tsAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
-    if (tsAiCopied != c.tsAiCopied) {
-        c.tsAiCopied = tsAiCopied;
-        needLayout = true;
-    }
-
-    const bool showTs = (shareTab == ShareTab::Tailscale);
-    const bool httpsReq = isTailscaleHttpsRequired();
-    const bool tsUnexpected = isTailscaleUnexpectedError();
-    if (httpsReq != c.httpsReq || tsUnexpected != c.tsUnexpected) {
-        c.httpsReq = httpsReq;
-        c.tsUnexpected = tsUnexpected;
-        needLayout = true;
-    }
-    showIfChanged(HostLabel, showTs);
-    showIfChanged(HintLabel, showTs);
-    showIfChanged(Copy, showTs && !model.url.empty());
-    showIfChanged(QR, showTs && !model.url.empty() && !compact() && qr.has_value());
-    enableIfChanged(Copy, !model.url.empty());
-    enableIfChanged(QR, !model.url.empty());
-    showIfChanged(TsOpenConsole, showTs && httpsReq);
-    enableIfChanged(TsOpenConsole, showTs && httpsReq);
-    showIfChanged(TsCopyAiBtn, showTs && tsUnexpected);
-    enableIfChanged(TsCopyAiBtn, showTs && tsUnexpected);
-
-    const bool showDirect = (shareTab == ShareTab::Direct);
-    const bool showExpanded = showDirect && model.directEnabled;
-    const bool hasDirectErr = !model.directError.empty();
-    set(DirectTitle, T(tv::i18n::Key::DirectCardTitle));
-    set(DirPortPill, L":" + std::to_wstring(model.directPort));
-    std::wstring sub = hasDirectErr        ? T(tv::i18n::Key::AiDirectFailed)
-                     : model.directEnabled ? T(tv::i18n::Key::DirectSubtitleActive)
-                                           : T(tv::i18n::Key::DirectSubtitleInactive);
-    set(DirectSubtitle, sub);
-    set(DirCopyAiBtn, T(dirAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
-    set(DirCopyBtn, T(directCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::BtnCopyLink));
-    if (dirAiCopied != c.dirAiCopied) {
-        c.dirAiCopied = dirAiCopied;
-        needLayout = true;
-    }
-    if (hasDirectErr != c.directError) {
-        c.directError = hasDirectErr;
-        invalidateControl(DirectSubtitle);
-        needLayout = true;
-    }
-
-    if (!model.directAddresses.empty()) {
-        directAddrIndex = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
-        set(DirAddrCombo, model.directAddresses[directAddrIndex].label);
-    } else {
-        set(DirAddrCombo, L"");
-    }
-
-    auto share = model.directEnabled ? currentDirectShareUrl() : L"";
-    auto qrUrl = model.directEnabled ? currentDirectQrUrl() : L"";
-    if (directQrText != qrUrl) {
-        directQrText = qrUrl;
-        directQr.reset();
-        if (!qrUrl.empty())
-            directQr = QrCode::encodeText(utf8(qrUrl).c_str());
-        invalidateControl(DirQrBtn);
-    }
-
-    showIfChanged(DirectTitle, showDirect);
-    showIfChanged(DirectSubtitle, showDirect);
-    showIfChanged(DirToggle, showDirect);
-    showIfChanged(DirCopyAiBtn, showDirect && hasDirectErr);
-    showIfChanged(DirPortPill, showDirect);
-    showIfChanged(DirAddrCombo, showExpanded && !model.directAddresses.empty());
-    showIfChanged(NoInterface, showExpanded && model.directAddresses.empty());
-    showIfChanged(DirCopyBtn, showExpanded);
-    showIfChanged(DirResetBtn, showExpanded);
-    showIfChanged(DirQrBtn, showExpanded && directQr.has_value());
-
-    enableIfChanged(DirToggle, model.reachable);
-    enableIfChanged(DirCopyAiBtn, showDirect && hasDirectErr);
-    enableIfChanged(DirPortPill, model.reachable);
-    enableIfChanged(DirCopyBtn, showExpanded && !share.empty());
-    enableIfChanged(DirResetBtn, showExpanded && model.reachable);
-    enableIfChanged(DirQrBtn, showExpanded && directQr.has_value());
-
-    if (model.directEnabled != c.directEnabled) {
-        c.directEnabled = model.directEnabled;
-        invalidateControl(DirToggle);
-    }
-
-    const bool tsActive = !model.url.empty() && model.networkError.empty();
-    const bool dirActive = model.directEnabled && model.directError.empty();
-    if (!c.initialized || shareTab != c.shareTab || tsActive != c.tsActive)
-        invalidateControl(TabTailscale);
-    if (!c.initialized || shareTab != c.shareTab || dirActive != c.dirActive)
-        invalidateControl(TabDirect);
-    if (shareTab != c.shareTab)
-        needLayout = true;
-    c.shareTab = shareTab;
-    c.tsActive = tsActive;
-    c.dirActive = dirActive;
-
-    const bool online = tsActive || dirActive;
-    const std::wstring nextState = !hasFetched         ? T(tv::i18n::Key::StatusStarting)
-                                   : !online           ? T(tv::i18n::Key::StatusOffline)
+    const bool online = (!model.url.empty() && model.networkError.empty()) ||
+                        (model.directEnabled && model.directError.empty());
+    const std::wstring nextState = !online             ? T(tv::i18n::Key::StatusOffline)
                                    : !model.displays   ? T(tv::i18n::Key::StatusNoDisplay)
                                    : model.connections ? tv::i18n::format(T(tv::i18n::Key::StatusConnectedFmt), L"{n}",
                                                                           std::to_wstring(model.connections))
                                                        : T(tv::i18n::Key::StatusReady);
-    if (controls[StatusLabel].text != nextState) {
-        set(StatusLabel, nextState);
-        needLayout = true;
-        needHeaderRedraw = true;
-    }
-
-    if (controls.size() != FirstPeer + peers.size())
-        controls.resize(FirstPeer + peers.size());
-    const bool emptyVisible = peers.empty();
-    const std::wstring emptyText = (!hasFetched && discovering)
-        ? T(tv::i18n::Key::DevicesLooking)
-        : T(stalePeers ? tv::i18n::Key::DevicesLoadFailed : tv::i18n::Key::DevicesEmpty);
-    if (controls[EmptyLabel].visible != emptyVisible) {
-        controls[EmptyLabel].visible = emptyVisible;
-        needLayout = true;
-    }
-    set(EmptyLabel, emptyText);
-    if (c.peerCount != peers.size()) {
-        c.peerCount = peers.size();
-        fitWindowHeight();
-        needLayout = true;
-    }
-
-    set(FooterVersion, L"v" + tv::i18n::toWide(tv::updater::currentVersion()));
-    const bool nextFooterIcon = dialogs.updateApplyBusy || model.updateState != "idle";
-    if (!c.initialized || nextFooterIcon != c.footerIcon) {
-        c.footerIcon = nextFooterIcon;
-        c.updateState = model.updateState;
-        c.updateProgress = model.updateProgress;
-        needLayout = true;
-    } else if (model.updateState != c.updateState || std::fabs(model.updateProgress - c.updateProgress) >= 0.005) {
-        c.updateState = model.updateState;
-        c.updateProgress = model.updateProgress;
-        invalidateControl(FooterVersion);
-    }
-
-    if (model.updateState == "verifying" || model.updateState == "installing") {
-        SetTimer(window, 8, 30, nullptr);
-    } else {
-        KillTimer(window, 8);
-    }
-
-    std::wstring footerTip;
-    if (model.updateState == "available" || model.updateState == "error") {
-        std::wstring ver = tv::i18n::toWide(model.updateAvailable.empty() && dialogs.activeUpdateInfo
-                                                ? dialogs.activeUpdateInfo->version
-                                                : model.updateAvailable);
-        footerTip = T(tv::i18n::Key::UpdateAvailableTitle);
-        if (!ver.empty()) footerTip += L" (v" + ver + L")";
-    } else if (model.updateState == "downloading") {
-        footerTip = T(tv::i18n::Key::UpdateDownloading);
-    } else if (model.updateState == "verifying") {
-        footerTip = T(tv::i18n::Key::UpdateVerifying);
-    } else if (model.updateState == "installing") {
-        footerTip = T(tv::i18n::Key::UpdateInstalling);
-    } else {
-        footerTip = T(tv::i18n::Key::UpdateCheckMenu);
-    }
-    if (!c.initialized || footerTip != c.footerTooltip) {
-        c.footerTooltip = footerTip;
-        updateTooltipText(FooterVersion, footerTip);
-    }
-
-    enableIfChanged(Login, model.reachable && !settingsBusy);
-    enableIfChanged(RemoteUnlock, !serviceBusy);
-    if (!c.initialized || model.login != c.login) {
-        c.login = model.login;
-        invalidateControl(Login);
-    }
-    if (!c.initialized || model.remoteUnlock != c.remoteUnlock) {
-        c.remoteUnlock = model.remoteUnlock;
-        invalidateControl(RemoteUnlock);
-    }
-
-    const bool wantFastPoll = model.reachable && model.url.empty() && model.networkError.empty();
-    if (wantFastPoll != c.fastPoll) {
-        c.fastPoll = wantFastPoll;
-        SetTimer(window, 1, c.fastPoll ? 300 : 2000, nullptr);
-    }
-
-    c.initialized = true;
-    startCardAnimation();
-    if (needLayout)
+    const bool stateChanged = (controls[StatusLabel].text != nextState);
+    set(StatusLabel, nextState);
+    if (stateChanged) {
         layout();
-    if (needHeaderRedraw) {
         RECT hdr{0, 0, px(width), px(kHeaderH)};
         RedrawWindow(window, &hdr, nullptr, RDW_INVALIDATE);
     }
-}
-
-void apply(Snapshot next) {
-    if (directToggleInFlight || desiredDirectEnabled.has_value()) {
-        next.directEnabled = desiredDirectEnabled.value_or(model.directEnabled);
+    syncShareTabVisibility();
+    startCardAnimation();
+    enableIfChanged(Login, model.reachable && !settingsBusy);
+    enableIfChanged(RemoteUnlock, !serviceBusy);
+    if (model.login != prevLogin)
+        invalidateControl(Login);
+    if (model.remoteUnlock != prevRemoteUnlock)
+        invalidateControl(RemoteUnlock);
+    static bool fastPoll = false;
+    const bool wantFastPoll = model.reachable && model.url.empty() && model.networkError.empty();
+    if (wantFastPoll != fastPoll) {
+        fastPoll = wantFastPoll;
+        SetTimer(window, 1, fastPoll ? 300 : 2000, nullptr);
     }
-    const bool tsWentOffline = !model.url.empty() && next.url.empty();
-    const bool tsCameOnline = model.url.empty() && !next.url.empty();
-    if (next.reachable) {
-        if (next.updateState == "idle" && !dialogs.updateApplyBusy) {
-            dialogs.activeUpdateInfo.reset();
-        }
-        if (dialogs.updateApplyBusy && next.updateState == "idle") {
-            next.updateState = model.updateState;
-            next.updateProgress = model.updateProgress;
-            next.updateAvailable = model.updateAvailable;
-            next.updateNotes = model.updateNotes;
-            next.updateCurrent = model.updateCurrent;
-        }
-        if (!next.updateAvailable.empty()) {
-            dialogs.activeUpdateCurrentVer = next.updateCurrent.empty() ? tv::updater::currentVersion() : next.updateCurrent;
-        }
-    } else if (dialogs.activeUpdateInfo && next.updateState == "idle" && !dialogs.updateApplyBusy) {
-        next.updateState = "available";
-        next.updateAvailable = dialogs.activeUpdateInfo->version;
-        next.updateNotes = dialogs.activeUpdateInfo->notes;
-        next.updateCurrent = dialogs.activeUpdateCurrentVer;
-    }
-    hasFetched = true;
-    model = std::move(next);
-    render();
     if (tsWentOffline || tsCameOnline)
         beginDiscovery();
     if (model.writeFailed)

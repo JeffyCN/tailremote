@@ -1,5 +1,5 @@
 #pragma once
-#include "media/Desktop.h"
+#include "Desktop.h"
 #include "Json.h"
 
 namespace tv::modes {

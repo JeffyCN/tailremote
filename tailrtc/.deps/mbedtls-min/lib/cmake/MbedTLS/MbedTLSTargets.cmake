@@ -59,7 +59,7 @@ endif()
 add_library(MbedTLS::everest STATIC IMPORTED)
 
 set_target_properties(MbedTLS::everest PROPERTIES
-  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/tmp/opencode/tailremote-linux-A/tailrtc/third_party/mbedtls_tailrtc_config.h\""
+  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/usr/local/tailremote/tailrtc/third_party/mbedtls_tailrtc_config.h\""
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include"
 )
 
@@ -67,7 +67,7 @@ set_target_properties(MbedTLS::everest PROPERTIES
 add_library(MbedTLS::p256m STATIC IMPORTED)
 
 set_target_properties(MbedTLS::p256m PROPERTIES
-  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/tmp/opencode/tailremote-linux-A/tailrtc/third_party/mbedtls_tailrtc_config.h\""
+  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/usr/local/tailremote/tailrtc/third_party/mbedtls_tailrtc_config.h\""
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include"
 )
 
@@ -75,7 +75,7 @@ set_target_properties(MbedTLS::p256m PROPERTIES
 add_library(MbedTLS::mbedcrypto STATIC IMPORTED)
 
 set_target_properties(MbedTLS::mbedcrypto PROPERTIES
-  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/tmp/opencode/tailremote-linux-A/tailrtc/third_party/mbedtls_tailrtc_config.h\""
+  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/usr/local/tailremote/tailrtc/third_party/mbedtls_tailrtc_config.h\""
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include/"
   INTERFACE_LINK_LIBRARIES "MbedTLS::everest;MbedTLS::p256m"
 )
@@ -84,7 +84,7 @@ set_target_properties(MbedTLS::mbedcrypto PROPERTIES
 add_library(MbedTLS::mbedx509 STATIC IMPORTED)
 
 set_target_properties(MbedTLS::mbedx509 PROPERTIES
-  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/tmp/opencode/tailremote-linux-A/tailrtc/third_party/mbedtls_tailrtc_config.h\""
+  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/usr/local/tailremote/tailrtc/third_party/mbedtls_tailrtc_config.h\""
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include/"
   INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
 )
@@ -93,7 +93,7 @@ set_target_properties(MbedTLS::mbedx509 PROPERTIES
 add_library(MbedTLS::mbedtls STATIC IMPORTED)
 
 set_target_properties(MbedTLS::mbedtls PROPERTIES
-  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/tmp/opencode/tailremote-linux-A/tailrtc/third_party/mbedtls_tailrtc_config.h\""
+  INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_CONFIG_FILE=\"/usr/local/tailremote/tailrtc/third_party/mbedtls_tailrtc_config.h\""
   INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include/"
   INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509"
 )

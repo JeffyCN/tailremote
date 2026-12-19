@@ -2,6 +2,147 @@
 
 namespace panel_ui {
 
+bool peerRelayInfo(const Peer &peer, std::string &regionOut) {
+    regionOut.clear();
+    if (stalePeers || peer.networkPath.rfind("relay:", 0) != 0)
+        return false;
+    auto raw = peer.networkPath.substr(6);
+    size_t a = raw.find_first_not_of(" \t\r\n");
+    if (a != std::string::npos) {
+        size_t b = raw.find_last_not_of(" \t\r\n");
+        regionOut = raw.substr(a, b - a + 1);
+    }
+    return true;
+}
+
+static std::wstring peerActionLabel(const Peer &peer) {
+    if (!peer.available) {
+        return peer.canWake ? T(tv::i18n::Key::DeviceWakeBtn) : T(tv::i18n::Key::DeviceOffline);
+    }
+    return (!stalePeers && peer.viewing) ? T(tv::i18n::Key::DeviceShowBtn) : T(tv::i18n::Key::DeviceConnectBtn);
+}
+
+std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
+    std::string region;
+    const bool isRelayed = peerRelayInfo(peer, region);
+    relayTagOut = region.empty() ? "DERP" : ("DERP (" + region + ")");
+    std::wstring sub;
+    if (!stalePeers && peer.viewing) {
+        sub = T(tv::i18n::Key::DeviceConnected);
+        if (peer.latencyMs) {
+            sub += L" \u00B7 " + std::to_wstring(*peer.latencyMs) + L" ms";
+        }
+        if (isRelayed) {
+            sub += L" \u00B7 " + wide(relayTagOut);
+        }
+        return sub;
+    }
+    if (peer.latencyMs) {
+        sub = std::to_wstring(*peer.latencyMs) + L" ms";
+    }
+    if (isRelayed) {
+        if (!sub.empty()) sub += L" \u00B7 ";
+        sub += wide(relayTagOut);
+    }
+    if (sub.empty()) {
+        sub = T(tv::i18n::Key::DeviceOnline);
+    }
+    return sub;
+}
+
+RECT peerRelayLinkRect(size_t index) {
+    if (stalePeers || index >= peers.size() || FirstPeer + index >= controls.size())
+        return {};
+    if (!copiedPeerDns.empty() && copiedPeerDns == peers[index].dns)
+        return {};
+    std::string region;
+    if (!peerRelayInfo(peers[index], region))
+        return {};
+    const auto &c = controls[FirstPeer + index];
+    if (!c.visible)
+        return {};
+    const int bw = c.rect.right - c.rect.left;
+    if (bw <= 0)
+        return {};
+
+    auto connectLabel = peerActionLabel(peers[index]);
+    float labelW = measureTextWidth(connectLabel, fmtSemiBold.Get());
+    float qrOuterW = pxf(86.0f);
+    float measuredBtnW = labelW + pxf(24.0f);
+    float btnW = std::min(std::max(measuredBtnW, qrOuterW), std::max(qrOuterW, float(bw) * 0.45f));
+    float btnX = float(bw) - pxf(15.0f) - btnW;
+
+    const float baseX = pxf(60.0f);
+    const float barW = pxf(2.5f);
+    const float barGap = pxf(1.5f);
+    const float subX = baseX + 3.0f * barW + 2.0f * barGap + pxf(5.0f);
+    const float iconR = pxf(5.5f);
+    const float iconGap = pxf(4.5f);
+    const float maxSubW = std::max(pxf(40.0f), btnX - subX - iconGap - iconR * 2.0f - pxf(10.0f));
+    std::string relayTag;
+    std::wstring sub = peerRelaySubtitle(peers[index], relayTag);
+    const float textW = std::min(measureTextWidth(sub, fmtSmall.Get()), maxSubW);
+    const float rightLocal = std::min(btnX - pxf(8.0f), subX + textW + iconGap + iconR * 2.0f + pxf(2.0f));
+
+    RECT rc{
+        c.rect.left + int(std::floor(baseX - pxf(2.0f))),
+        c.rect.top + int(std::floor(pxf(28.0f))),
+        c.rect.left + int(std::ceil(rightLocal)),
+        c.rect.top + int(std::ceil(pxf(48.0f))),
+    };
+    RECT client{};
+    if (window && GetClientRect(window, &client)) {
+        RECT middle{0, px(kHeaderH), client.right, px(height - kFooterH)};
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &rc, &middle))
+            return {};
+        return clipped;
+    }
+    return rc;
+}
+
+RECT peerNameRect(size_t index) {
+    if (index >= peers.size() || FirstPeer + index >= controls.size())
+        return {};
+    const auto &peer = peers[index];
+    if (peer.url.empty())
+        return {};
+    const auto &c = controls[FirstPeer + index];
+    if (!c.visible)
+        return {};
+    const int bw = c.rect.right - c.rect.left;
+    if (bw <= 0)
+        return {};
+
+    auto connectLabel = peerActionLabel(peer);
+    float labelW = measureTextWidth(connectLabel, fmtSemiBold.Get());
+    float qrOuterW = pxf(86.0f);
+    float measuredBtnW = labelW + pxf(24.0f);
+    float btnW = std::min(std::max(measuredBtnW, qrOuterW), std::max(qrOuterW, float(bw) * 0.45f));
+    float btnX = float(bw) - pxf(15.0f) - btnW;
+
+    float nameW = std::max(pxf(60.0f), btnX - pxf(72.0f));
+    float textW = std::min(measureTextWidth(peer.name, fmtPeer.Get()), nameW);
+    if (textW <= 0.0f)
+        return {};
+
+    RECT rc{
+        c.rect.left + int(std::floor(pxf(60.0f))),
+        c.rect.top + int(std::floor(pxf(8.0f))),
+        c.rect.left + int(std::ceil(pxf(60.0f) + textW + pxf(2.0f))),
+        c.rect.top + int(std::ceil(pxf(30.0f))),
+    };
+    RECT client{};
+    if (window && GetClientRect(window, &client)) {
+        RECT middle{0, px(kHeaderH), client.right, px(height - kFooterH)};
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &rc, &middle))
+            return {};
+        return clipped;
+    }
+    return rc;
+}
+
 static void drawControl(int id) {
     const auto &control = controls[id];
     if (!control.visible) return;
@@ -178,13 +319,19 @@ static void drawControl(int id) {
             auto *tf = fmtMono ? fmtMono.Get() : fmtSmall.Get();
             drawText(controls[FooterVersion].text, tf, pxf(6.0f), 0.0f, float(bw) - pxf(12.0f), float(bh), hot ? ink : muted);
         }
+    } else if (id == LangMenu) {
+        if (hot || pressed) {
+            float pillH = float(bh) - pxf(1.0f);
+            fillRoundRect(0.0f, pxf(0.5f), float(bw), pillH, pillH * 0.5f, pressed ? tint : btnHover, line, 0.0f, 0.0f);
+        }
+        drawGlobeIcon(float(bw) * 0.5f, float(bh) * 0.5f, pxf(6.2f), (hot || pressed) ? ink : muted);
     } else if (id == Login || id == RemoteUnlock) {
         bool checked = id == Login ? model.login : model.remoteUnlock;
         float cbSize = pxf(15.0f);
         float cbY = (float(bh) - cbSize) * 0.5f;
         drawCheckbox(pxf(2.0f), cbY, cbSize, checked, hot, enabled);
         drawText(controls[id].text, fmtRegular.Get(), cbSize + pxf(8.0f), 0.0f,
-                 float(bw) - cbSize - pxf(8.0f), float(bh), enabled ? muted : line);
+                 float(bw) - cbSize - pxf(10.0f), float(bh), enabled ? muted : line);
     } else if (id >= FirstPeer) {
         size_t index = id - FirstPeer;
         if (hot || pressed)
@@ -196,53 +343,46 @@ static void drawControl(int id) {
         }
         const auto &peer = peers[index];
         const bool isOffline = !peer.available;
-        const bool isControlling = !isOffline && !stalePeers && peerIsControlling(peer);
-        const bool isViewing = !isOffline && !stalePeers && peer.viewing && !isControlling;
+        const bool isViewing = !isOffline && !stalePeers && peer.viewing;
         const bool isCopied = !copiedPeerDns.empty() && copiedPeerDns == peer.dns;
         const std::wstring fbKey = peerFeedbackKey(peer);
         const auto fbIt = peerWakeFeedback.find(fbKey);
         const bool hasWakeFeedback = isOffline && fbIt != peerWakeFeedback.end() && GetTickCount64() < fbIt->second.expiresAt;
-        const bool hasAction = !isOffline || peer.canWake;
-        auto connectLabel = hasAction ? peerActionLabel(peer) : std::wstring();
-        float labelW = hasAction ? measureTextWidth(connectLabel, fmtSemiBold.Get()) : 0.0f;
-        float btnW = peerActionButtonWidth(bw);
+        auto connectLabel = peerActionLabel(peer);
+        float labelW = measureTextWidth(connectLabel, fmtSemiBold.Get());
+        float qrOuterW = pxf(86.0f);
+        float measuredBtnW = labelW + pxf(24.0f);
+        float btnW = std::min(std::max(measuredBtnW, qrOuterW), std::max(qrOuterW, float(bw) * 0.45f));
         float btnH = pxf(28.0f);
         float btnX = float(bw) - pxf(15.0f) - btnW, btnY = (float(bh) - btnH) * 0.5f;
-        float textRight = hasAction ? btnX : (float(bw) - pxf(15.0f));
 
         float iconSize = pxf(34.0f);
         float iconY = (float(bh) - iconSize) * 0.5f;
         drawLaptopTile(pxf(14.0f), iconY, iconSize, iconSize, pxf(9.0f), isOffline, peer.deviceType == "desktop");
-        float nameW = std::max(pxf(60.0f), textRight - pxf(72.0f));
+        float nameW = std::max(pxf(60.0f), btnX - pxf(72.0f));
         drawText(peer.name, fmtPeer.Get(), pxf(60.0f), pxf(8.0f), nameW, pxf(22.0f), ink);
         if (isCopied) {
             drawText(T(tv::i18n::Key::BtnCopied), fmtSmall.Get(),
-                     pxf(60.0f), pxf(29.0f), std::max(pxf(50.0f), textRight - pxf(72.0f)), pxf(18.0f), good);
+                     pxf(60.0f), pxf(29.0f), std::max(pxf(50.0f), btnX - pxf(72.0f)), pxf(18.0f), good);
         } else if (hasWakeFeedback) {
             float dotR = pxf(3.0f);
             COLORREF fbColor = fbIt->second.isError ? warnOrange : good;
             auto dotBr = makeBrush(fbColor);
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pxf(63.0f), pxf(38.0f)), dotR, dotR), dotBr.Get());
             drawText(fbIt->second.text, fmtSmall.Get(),
-                     pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), textRight - pxf(83.0f)), pxf(18.0f), fbColor);
+                     pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), btnX - pxf(83.0f)), pxf(18.0f), fbColor);
         } else if (isOffline) {
             float dotR = pxf(3.0f);
             auto dotBr = makeBrush(muted);
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pxf(63.0f), pxf(38.0f)), dotR, dotR), dotBr.Get());
-            drawText(formatOfflineSubtitle(peer), fmtSmall.Get(),
-                     pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), textRight - pxf(83.0f)), pxf(18.0f), muted);
+            drawText(T(tv::i18n::Key::DeviceOffline), fmtSmall.Get(),
+                     pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), btnX - pxf(83.0f)), pxf(18.0f), muted);
         } else if (stalePeers) {
             float dotR = pxf(3.0f);
             auto dotBr = makeBrush(muted);
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pxf(63.0f), pxf(38.0f)), dotR, dotR), dotBr.Get());
             drawText(T(tv::i18n::Key::DeviceLastSeenOnline), fmtSmall.Get(),
                      pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), btnX - pxf(83.0f)), pxf(18.0f), muted);
-        } else if (isControlling) {
-            float dotR = pxf(3.0f);
-            auto dotBr = makeBrush(accent);
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pxf(63.0f), pxf(38.0f)), dotR, dotR), dotBr.Get());
-            drawText(T(tv::i18n::Key::DeviceControlling), fmtSmall.Get(),
-                     pxf(71.0f), pxf(29.0f), std::max(pxf(50.0f), textRight - pxf(83.0f)), pxf(18.0f), muted);
         } else {
             std::string relayRegion;
             const bool isRelayed = peerRelayInfo(peer, relayRegion);
@@ -302,8 +442,13 @@ static void drawControl(int id) {
             }
         }
 
-        if (hasAction) {
-            const bool isConnecting = isOffline ? (wakingPeers.count(fbKey) != 0) : isPeerConnecting(peers[index].dns);
+        const bool isConnecting = isOffline ? (wakingPeers.count(fbKey) != 0) : isPeerConnecting(peers[index].dns);
+        if (isOffline && !peer.canWake) {
+            COLORREF pillBg = darkMode ? RGB(36, 40, 48) : RGB(242, 243, 246);
+            fillRoundRect(btnX, btnY, btnW, btnH, pxf(8.0f), pillBg, line, 1.0f, 1.0f);
+            float startX = btnX + (btnW - labelW) * 0.5f;
+            drawText(connectLabel, fmtSemiBold.Get(), startX, btnY, labelW + pxf(2.0f), btnH, muted);
+        } else {
             const bool secondaryBtn = isViewing || isOffline;
             COLORREF btnFg = secondaryBtn ? ink : accentText;
             if (secondaryBtn) {
@@ -357,31 +502,19 @@ static void drawControl(int id) {
                 auto isFinder = [n](int x, int y) {
                     return (x < 7 && y < 7) || (x >= n - 7 && y < 7) || (x < 7 && y >= n - 7);
                 };
-                ComPtr<ID2D1RoundedRectangleGeometry> clipGeom;
-                ComPtr<ID2D1Layer> clipLayer;
-                bool pushedClip = false;
-                if (theme.d2dFactory &&
-                    SUCCEEDED(theme.d2dFactory->CreateRoundedRectangleGeometry(
-                        D2D1::RoundedRect(D2D1::RectF(qx, qy, qx + avail, qy + avail), 2.5f * mod, 2.5f * mod),
-                        &clipGeom)) &&
-                    SUCCEEDED(rt->CreateLayer(nullptr, &clipLayer))) {
-                    rt->PushLayer(D2D1::LayerParameters(D2D1::RectF(qx, qy, qx + avail, qy + avail), clipGeom.Get()),
-                                  clipLayer.Get());
-                    pushedClip = true;
-                }
-                rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                const float pad = 0.2f;
+                rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 for (int j = 0; j < n; ++j)
                     for (int i = 0; i < n; ++i) {
                         if (customFinders && isFinder(i, j))
                             continue;
                         if (qrToDraw->getModule(i, j)) {
                             rt->FillRectangle(
-                                D2D1::RectF(qx + float(i) * mod - pad, qy + float(j) * mod - pad,
-                                            qx + float(i + 1) * mod + pad, qy + float(j + 1) * mod + pad),
+                                D2D1::RectF(qx + float(i) * mod, qy + float(j) * mod,
+                                            qx + float(i + 1) * mod, qy + float(j + 1) * mod),
                                 blk.Get());
                         }
                     }
+                rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 if (customFinders && theme.d2dFactory) {
                     enum class OuterCorner { TopLeft, TopRight, BottomLeft };
                     auto makeOneCornerPath = [&](float l, float t, float r, float b, OuterCorner corner,
@@ -446,9 +579,6 @@ static void drawControl(int id) {
                             rt->FillGeometry(core.Get(), blk.Get());
                         }
                     }
-                }
-                if (pushedClip) {
-                    rt->PopLayer();
                 }
             }
         } else {
@@ -601,7 +731,7 @@ void paint() {
 
         fillRoundRect(pxf(float((width - 178) / 2 + 2) + 88 * tabAnim), pxf(13), pxf(86), pxf(22), pxf(6),
                       segSelected, line, highContrast ? 1.f : darkMode ? .85f : .45f);
-        for (int id : {StatusLabel, TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
+        for (int id : {StatusLabel, LangMenu, TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
             drawControl(id);
         if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
             discardPanelTarget();

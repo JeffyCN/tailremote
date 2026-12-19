@@ -428,8 +428,7 @@ inline bool forEachDirEntry(const std::wstring& dir, Fn&& fn) {
 }
 
 template <class Fn>
-inline bool forEachRecursive(const std::wstring& root, Fn&& fn, DWORD* winErrOut = nullptr) {
-    if (winErrOut) *winErrOut = 0;
+inline bool forEachRecursive(const std::wstring& root, Fn&& fn) {
     struct Frame {
         std::wstring dir;
         std::wstring relPrefix;
@@ -446,7 +445,6 @@ inline bool forEachRecursive(const std::wstring& root, Fn&& fn, DWORD* winErrOut
         if (h == INVALID_HANDLE_VALUE) {
             const DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
-            if (winErrOut) *winErrOut = err;
             return false;
         }
         do {
@@ -471,10 +469,7 @@ inline bool forEachRecursive(const std::wstring& root, Fn&& fn, DWORD* winErrOut
         } while (FindNextFileW(h, &fd));
         const DWORD nextErr = keepGoing ? GetLastError() : ERROR_NO_MORE_FILES;
         FindClose(h);
-        if (keepGoing && nextErr != ERROR_NO_MORE_FILES) {
-            if (winErrOut) *winErrOut = nextErr;
-            return false;
-        }
+        if (keepGoing && nextErr != ERROR_NO_MORE_FILES) return false;
     }
     return true;
 }

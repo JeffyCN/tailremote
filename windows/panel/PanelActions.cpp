@@ -1,4 +1,3 @@
-#include "BrowserSelect.h"
 #include "PanelState.h"
 #include "WinFs.h"
 
@@ -52,106 +51,40 @@ bool focusExistingPeerWindow(const std::wstring &peerName) {
     SetForegroundWindow(ctx.found);
     return true;
 }
-std::wstring findAppPathExe(const wchar_t *exeName) {
-    std::wstring subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\";
-    subkey += exeName;
+std::wstring findInstalledChrome() {
+    static constexpr wchar_t kAppPaths[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe";
     const HKEY kRoots[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     for (HKEY root : kRoots) {
         wchar_t buf[MAX_PATH]{};
         DWORD sz = sizeof(buf);
-        if (RegGetValueW(root, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS &&
+        if (RegGetValueW(root, kAppPaths, nullptr, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS &&
             buf[0] != L'\0') {
-            std::wstring path = normalizeExePath(buf);
-            if (!path.empty() && tv::fs::exists(path))
+            std::wstring path(buf);
+            if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"')
+                path = path.substr(1, path.size() - 2);
+            if (tv::fs::exists(path))
                 return path;
         }
     }
-    return {};
-}
-
-std::wstring findInKnownFolders(std::initializer_list<KNOWNFOLDERID> folders,
-                                std::initializer_list<const wchar_t *> relPaths) {
-    for (const wchar_t *rel : relPaths) {
-        for (const auto &folderId : folders) {
-            PWSTR folder = nullptr;
-            if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &folder)) && folder) {
-                auto candidate = tv::fs::join(folder, rel);
-                CoTaskMemFree(folder);
-                if (tv::fs::exists(candidate))
-                    return candidate;
-            }
+    const KNOWNFOLDERID kFolders[] = {
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_LocalAppData,
+    };
+    for (const auto &folderId : kFolders) {
+        PWSTR folder = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &folder)) && folder) {
+            auto candidate = tv::fs::join(folder, L"Google\\Chrome\\Application\\chrome.exe");
+            CoTaskMemFree(folder);
+            if (tv::fs::exists(candidate))
+                return candidate;
         }
-    }
-    return {};
-}
-
-std::wstring findInstalledBrowser(BrowserFamily family) {
-    switch (family) {
-    case BrowserFamily::Chrome:
-        if (auto p = findAppPathExe(L"chrome.exe"); !p.empty() && isRecognizedChromiumAppModeExe(p))
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_LocalAppData},
-            {L"Google\\Chrome\\Application\\chrome.exe",
-             L"Google\\Chrome Beta\\Application\\chrome.exe",
-             L"Google\\Chrome Dev\\Application\\chrome.exe",
-             L"Google\\Chrome SxS\\Application\\chrome.exe"});
-    case BrowserFamily::Edge:
-        if (auto p = findAppPathExe(L"msedge.exe"); !p.empty())
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_ProgramFilesX86, FOLDERID_ProgramFiles, FOLDERID_LocalAppData},
-            {L"Microsoft\\Edge\\Application\\msedge.exe",
-             L"Microsoft\\Edge Beta\\Application\\msedge.exe",
-             L"Microsoft\\Edge Dev\\Application\\msedge.exe",
-             L"Microsoft\\Edge SxS\\Application\\msedge.exe"});
-    case BrowserFamily::Brave:
-        if (auto p = findAppPathExe(L"brave.exe"); !p.empty())
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_LocalAppData},
-            {L"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-             L"BraveSoftware\\Brave-Browser-Beta\\Application\\brave.exe",
-             L"BraveSoftware\\Brave-Browser-Nightly\\Application\\brave.exe"});
-    case BrowserFamily::Chromium:
-        if (auto p = findAppPathExe(L"chromium.exe"); !p.empty())
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
-            {L"Chromium\\Application\\chrome.exe",
-             L"Chromium\\Application\\chromium.exe"});
-    case BrowserFamily::Helium:
-        if (auto p = findAppPathExe(L"helium.exe"); !p.empty())
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
-            {L"imput\\Helium\\Application\\helium.exe",
-             L"imput\\Helium\\Application\\chrome.exe",
-             L"Helium\\Application\\helium.exe",
-             L"Helium\\Application\\chrome.exe"});
-    case BrowserFamily::Vivaldi:
-        if (auto p = findAppPathExe(L"vivaldi.exe"); !p.empty())
-            return p;
-        return findInKnownFolders(
-            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
-            {L"Vivaldi\\Application\\vivaldi.exe"});
-    }
-    return {};
-}
-
-std::wstring queryDefaultHttpsExe() {
-    wchar_t browser[MAX_PATH]{};
-    DWORD len = ARRAYSIZE(browser);
-    if (SUCCEEDED(AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, L"https", nullptr, browser, &len)) &&
-        len > 0) {
-        std::wstring clean = normalizeExePath(browser);
-        if (!clean.empty() && tv::fs::exists(clean))
-            return clean;
     }
     return {};
 }
 } // namespace
-LRESULT CALLBACK hoverProc(HWND w, UINT msg, WPARAM a, LPARAM b, UINT_PTR subclassId, DWORD_PTR) {
+LRESULT CALLBACK hoverProc(HWND w, UINT msg, WPARAM a, LPARAM b, UINT_PTR, DWORD_PTR) {
     if (msg == WM_ERASEBKGND)
         return 1;
     if (msg == WM_MOUSEMOVE && hotButton != w) {
@@ -167,9 +100,6 @@ LRESULT CALLBACK hoverProc(HWND w, UINT msg, WPARAM a, LPARAM b, UINT_PTR subcla
         hotButton = nullptr;
         if (msg == WM_MOUSELEAVE)
             InvalidateRect(w, nullptr, FALSE);
-    }
-    if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(w, hoverProc, subclassId);
     }
     return DefSubclassProc(w, msg, a, b);
 }
@@ -196,17 +126,8 @@ std::wstring currentDirectShareUrl() {
     return a.shareUrl.empty() ? a.url : a.shareUrl;
 }
 
-std::wstring currentDirectQrUrl() {
-    if (model.directAddresses.empty())
-        return {};
-    int idx = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
-    const auto &a = model.directAddresses[idx];
-    if (!a.qrUrl.empty())
-        return a.qrUrl;
-    return a.shareUrl.empty() ? a.url : a.shareUrl;
-}
-
-void copyTextToClipboard(const std::wstring &text, UINT timerId, UINT durationMs) {
+void copyTextToClipboard(const std::wstring &text, int feedbackBtn, UINT timerId,
+                         tv::i18n::Key copiedKey, UINT durationMs) {
     if (text.empty())
         return;
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
@@ -227,10 +148,15 @@ void copyTextToClipboard(const std::wstring &text, UINT timerId, UINT durationMs
                         tsAiCopied = true;
                     if (timerId == 13)
                         dirAiCopied = true;
-                    if (timerId) {
-                        SetTimer(window, timerId, durationMs, nullptr);
-                        render();
+                    if (feedbackBtn) {
+                        set(feedbackBtn, T(copiedKey));
+                        if (timerId == 12 || timerId == 13)
+                            layout();
+                        else
+                            invalidateControl(feedbackBtn);
                     }
+                    if (timerId)
+                        SetTimer(window, timerId, durationMs, nullptr);
                     return;
                 }
             }
@@ -272,7 +198,7 @@ static std::wstring redactTokens(const std::wstring &input) {
 }
 
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
-                  UINT timerId) {
+                  int feedbackBtn, UINT timerId) {
     const bool isZh = (appliedLanguage == "zh-Hans" || appliedLanguage == "zh-Hant");
     const std::wstring ver = tv::i18n::toWide(
         model.updateCurrent.empty() ? tv::updater::currentVersion() : model.updateCurrent);
@@ -295,10 +221,10 @@ void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, con
                  L"Error: " + cleanErr + L"\r\n"
                  L"Status: " + cleanStatus;
     }
-    copyTextToClipboard(prompt, timerId, 2000);
+    copyTextToClipboard(prompt, feedbackBtn, timerId, tv::i18n::Key::AiCopiedBtn, 2000);
 }
 
-void copy() { copyTextToClipboard(model.url, 2); }
+void copy() { copyTextToClipboard(model.url, Copy, 2); }
 
 void pumpDirectToggleQueue() {
     if (directToggleInFlight || !desiredDirectEnabled.has_value())
@@ -323,7 +249,11 @@ void toggleDirectOptimistic(bool next) {
     desiredDirectEnabled = next;
     if (!next && portWindow)
         DestroyWindow(portWindow);
-    render();
+    syncDirectControls();
+    invalidateControl(TabDirect);
+    invalidateControl(StatusLabel);
+    startCardAnimation();
+    layout();
     pumpDirectToggleQueue();
 }
 
@@ -371,12 +301,17 @@ void beginDiscovery(bool background) {
 }
 
 void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
+    size_t oldCount = peers.size();
     if (!complete) {
         if (!result || result->size() <= peers.size())
             return;
         stalePeers = false;
         peers = std::move(*result);
-        render(true);
+        controls.resize(FirstPeer + peers.size());
+        controls[EmptyLabel].visible = peers.empty();
+        if (oldCount != peers.size())
+            fitWindowHeight();
+        layout();
         return;
     }
     const bool prevStale = stalePeers;
@@ -384,10 +319,9 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
     bool changed = (stalePeers != prevStale);
     if (result && *result != peers) {
         changed = true;
-        std::wstring dns = (focused >= FirstPeer && size_t(focused - FirstPeer) < peers.size())
-            ? peers[focused - FirstPeer].dns
-            : L"";
+        std::wstring dns = focused >= FirstPeer ? peers[focused - FirstPeer].dns : L"";
         peers = std::move(*result);
+        controls.resize(FirstPeer + peers.size());
         if (focused >= FirstPeer) {
             auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer &p) { return p.dns == dns; });
             focused = peer == peers.end() ? Login : FirstPeer + int(peer - peers.begin());
@@ -397,22 +331,41 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
         pressedPeerRelay = -1;
         pressedPeerName = -1;
     }
-    render(changed);
+    const bool nextEmptyVisible = peers.empty();
+    const std::wstring nextEmptyText = T(result ? tv::i18n::Key::DevicesEmpty : tv::i18n::Key::DevicesLoadFailed);
+    if (controls[EmptyLabel].visible != nextEmptyVisible || controls[EmptyLabel].text != nextEmptyText) {
+        controls[EmptyLabel].visible = nextEmptyVisible;
+        set(EmptyLabel, nextEmptyText);
+        changed = true;
+    }
+    if (oldCount != peers.size())
+        fitWindowHeight();
+    if (changed)
+        layout();
 }
 
 bool openUrl(const std::wstring &url, bool appMode) {
-    const std::wstring defaultExe = queryDefaultHttpsExe();
     if (appMode) {
-        if (auto browser = resolveAppModeBrowser(defaultExe, findInstalledBrowser); !browser.empty()) {
+        if (auto chrome = findInstalledChrome(); !chrome.empty()) {
             const std::wstring arg = L"--app=" + url;
-            if ((INT_PTR)ShellExecuteW(window, L"open", browser.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+            if ((INT_PTR)ShellExecuteW(window, L"open", chrome.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
                 return true;
         }
     }
-    if (!defaultExe.empty() && !isSystemUrlWrapperExe(defaultExe)) {
-        const std::wstring arg = L"\"" + url + L"\"";
-        if ((INT_PTR)ShellExecuteW(window, L"open", defaultExe.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
-            return true;
+    wchar_t browser[MAX_PATH]{};
+    DWORD len = ARRAYSIZE(browser);
+    if (SUCCEEDED(AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, L"https", nullptr, browser, &len)) &&
+        len > 0 && tv::fs::exists(browser)) {
+        auto fname = tv::fs::filename(browser);
+        for (auto &ch : fname)
+            ch = towlower(ch);
+        if (fname.size() > 4 && fname.compare(fname.size() - 4, 4, L".exe") == 0 &&
+            fname != L"openwith.exe" && fname != L"launchwinapp.exe" && fname != L"rundll32.exe") {
+            const bool isChromium = (fname == L"msedge.exe" || fname == L"chrome.exe" || fname == L"brave.exe");
+            const std::wstring arg = (appMode && isChromium) ? (L"--app=" + url) : (L"\"" + url + L"\"");
+            if ((INT_PTR)ShellExecuteW(window, L"open", browser, arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+                return true;
+        }
     }
     return (INT_PTR)ShellExecuteW(window, nullptr, url.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
 }
@@ -467,14 +420,12 @@ void wakePeerAt(size_t i) {
         payload->key = key;
         payload->ok = res.ok;
         if (res.ok) {
-            auto host = res.via.empty()
-                ? tv::i18n::tr(lang, tv::i18n::Key::ThisPc)
-                : tv::i18n::toWide(res.via);
+            auto host = tv::i18n::toWide(res.via.empty() ? "This PC" : res.via);
             payload->text = tv::i18n::format(tv::i18n::tr(lang, tv::i18n::Key::DeviceWakeSentViaFmt), L"{host}", host);
         } else {
-            const bool noRelay = res.error.find("no online TailRemote peer") != std::string::npos
-                || res.error.find("Not on ") != std::string::npos;
-            payload->text = tv::i18n::tr(lang, noRelay ? tv::i18n::Key::DeviceWakeNoRelay : tv::i18n::Key::DeviceWakeFailed);
+            payload->text = res.error.empty()
+                ? tv::i18n::tr(lang, tv::i18n::Key::DeviceWakeFailed)
+                : tv::i18n::toWide(res.error);
         }
         if (!PostMessageW(owner, wakeDone, 0, reinterpret_cast<LPARAM>(payload.get()))) {
             return;
@@ -498,7 +449,8 @@ void activate(int id) {
     case RemoteUnlock: {
         bool enable = !model.remoteUnlock;
         serviceBusy = true;
-        render();
+        controls[RemoteUnlock].enabled = false;
+        invalidateControl(RemoteUnlock);
         HWND owner = window;
         std::thread([owner, enable] {
             wchar_t selfPath[MAX_PATH]{};
@@ -545,7 +497,7 @@ void activate(int id) {
             std::wstring st = L"reachable=" + std::wstring(model.reachable ? L"true" : L"false") +
                               L", directEnabled=" + std::wstring(model.directEnabled ? L"true" : L"false") +
                               L", directPort=" + std::to_wstring(model.directPort);
-            copyAiPrompt(L"Tailscale host setup", model.networkError, st, 12);
+            copyAiPrompt(L"Tailscale host setup", model.networkError, st, TsCopyAiBtn, 12);
         }
         return;
     }
@@ -555,7 +507,7 @@ void activate(int id) {
                               L", port=" + std::to_wstring(model.directPort) +
                               L", interfaces=" + std::to_wstring(model.directAddresses.size());
             copyAiPrompt(L"Direct Network (port " + std::to_wstring(model.directPort) + L")",
-                         model.directError, st, 13);
+                         model.directError, st, DirCopyAiBtn, 13);
         }
         return;
     }
@@ -563,13 +515,15 @@ void activate(int id) {
         const bool isInFlight = dialogs.updateApplyBusy || model.updateState == "downloading" ||
                                 model.updateState == "verifying" || model.updateState == "installing";
         if (isInFlight) return;
-        if (model.updateState == "available") {
-            promptAvailableUpdate();
-        } else if (model.updateState == "error") {
+        if (model.updateState == "available" || model.updateState == "error") {
             startUpdateInstall();
         } else {
             startUpdateCheck(true);
         }
+        return;
+    }
+    case LangMenu: {
+        openLanguageMenu();
         return;
     }
     case TabTailscale:
@@ -580,7 +534,9 @@ void activate(int id) {
             saveShareTab(shareTab);
             if (portWindow)
                 DestroyWindow(portWindow);
-            render();
+            syncShareTabVisibility();
+            startCardAnimation();
+            layout();
         }
         return;
     }
@@ -599,16 +555,14 @@ void activate(int id) {
         }
         RECT r = controlScreenRect(DirAddrCombo);
         UINT choice = showPopupMenu(window, r.left, r.bottom + px(4), items);
-        if (!window || !IsWindow(window))
-            return;
         if (choice >= 3000 && choice < 3000 + model.directAddresses.size()) {
             directAddrIndex = int(choice - 3000);
-            render();
+            syncDirectControls();
         }
         return;
     }
     case DirCopyBtn: {
-        copyTextToClipboard(currentDirectShareUrl(), 4);
+        copyTextToClipboard(currentDirectShareUrl(), DirCopyBtn, 4);
         return;
     }
     case DirResetBtn: {
@@ -620,11 +574,47 @@ void activate(int id) {
     case Login: {
         pending = !model.login;
         settingsBusy = true;
-        render();
+        controls[Login].enabled = false;
+        invalidateControl(Login);
         refresh();
         return;
     }
     case Copy: copy(); return;
+    }
+}
+
+void openLanguageMenu() {
+    std::vector<PopupMenuItem> items;
+    const auto &opts = tv::i18n::allOptions();
+    for (size_t i = 0; i < opts.size(); ++i) {
+        std::wstring label = (i == 0) ? T(tv::i18n::Key::LanguageFollowSystem) : std::wstring(opts[i].label);
+        items.push_back({UINT(1000 + i), std::move(label), model.languagePreference == opts[i].code, false});
+    }
+    // Only show VDD action in the host panel menu when the driver isn't installed yet (for one-click UAC setup)
+    // or when a virtual display is currently active (local escape hatch to remove it); adding virtual displays
+    // once installed is handled from the remote viewer, and updates are triggered via the bottom-left version label.
+    if (!model.vddDriverInstalled || model.hasVirtualDisplay) {
+        items.push_back({0, L"", false, false});
+        items.push_back({2001, T(model.hasVirtualDisplay ? tv::i18n::Key::VddRemoveMenu : tv::i18n::Key::VddAddMenu),
+                         false, vddBusy || !model.reachable});
+    }
+
+    RECT r = controlScreenRect(LangMenu);
+    UINT choice = showPopupMenu(window, r.left, r.bottom + px(4), items);
+
+    if (choice >= 1000 && choice < 1000 + opts.size()) {
+        std::string code = opts[choice - 1000].code;
+        model.languagePreference = code;
+        model.language = tv::i18n::resolveLanguage(code);
+        applyLanguage();
+        apply(model);
+        std::thread([code] {
+            auto doc = tv::MutJsonDoc::object();
+            doc.root().set("language", code);
+            postSettings(doc.dump());
+        }).detach();
+    } else if (choice == 2001) {
+        triggerVirtualDisplayAction();
     }
 }
 

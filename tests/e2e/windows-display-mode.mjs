@@ -43,7 +43,7 @@ export async function testPhysicalMode({url, evaluate, until, call, ready}) {
   await pixels(original.pixelWidth,original.pixelHeight);
   assert(!(await row()).canRestore);
   await open();
-  await evaluate(`(()=>{const s=document.querySelector('select[aria-label="Host resolution"]');s.value='${target.width} x ${target.height}';s.dispatchEvent(new Event('change'));})()`);
+  await evaluate(`(()=>{const s=document.querySelector('select[aria-label="Host resolution"]');s.value='${target.width} \u00d7 ${target.height}';s.dispatchEvent(new Event('change'));})()`);
   await pixels(target.width,target.height);
   await call('Page.navigate',{url:'about:blank'});
   await delay(800);

@@ -1748,7 +1748,7 @@ static int do_start(int argc, char **argv) {
         strncpy(app->web_root, web_root_s, sizeof(app->web_root)-1);
     } else {
         if (access("web/index.html", R_OK) == 0) strncpy(app->web_root, "web", sizeof(app->web_root)-1);
-        else if (access("/tmp/opencode/tailremote-linux-B/web/index.html", R_OK) == 0) strncpy(app->web_root, "/tmp/opencode/tailremote-linux-B/web", sizeof(app->web_root)-1);
+        else if (access("/var/lib/tailremote/web/index.html", R_OK) == 0) strncpy(app->web_root, "/var/lib/tailremote/web", sizeof(app->web_root)-1);
         else strncpy(app->web_root, "web", sizeof(app->web_root)-1);
     }
     if (app->no_token) {

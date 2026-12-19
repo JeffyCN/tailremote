@@ -1,14 +1,10 @@
 #pragma once
-#include "media/VirtualDisplayPolicy.h"
 #include <windows.h>
 #include <functional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace tv::vdd {
-
-using policy::DriverState;
 
 struct DriverSpec {
     std::string version;
@@ -20,26 +16,13 @@ struct InstallResult {
     bool ok = false;
     bool cancelled = false;
     std::string error;
-    std::string detail;
 };
 
-// Returns true if the URL uses HTTPS on an approved VDD mirror host.
-bool isApprovedVddMirrorUrl(std::string_view url);
-
-// Merges approved HTTPS mirror URLs from manifest JSON while keeping the pinned SHA-256 hash.
-DriverSpec mergeRemoteDriverManifest(const DriverSpec& pinned, std::string_view manifestJson);
-
-// Returns the compiled-in pinned driver specification.
-DriverSpec pinnedDriverSpec();
-
 // Returns pinned 26.12.3 spec for Windows x64,
-// with approved HTTPS mirror URLs optionally updated from https://updates.tailremote.com/latest.json.
+// optionally overridden by https://updates.tailremote.com/latest.json drivers section.
 DriverSpec resolveDriverSpec();
 
-// Queries the Virtual Display Driver (Root\MttVDD) device state.
-DriverState queryDriverState();
-
-// Returns true if the Virtual Display Driver (Root\MttVDD) device is installed (enabled or disabled).
+// Returns true if the Virtual Display Driver (Root\MttVDD) device is installed.
 bool isDriverInstalled();
 
 // Returns true if the given GDI display device name (e.g. L"\\\\.\\DISPLAY2") belongs to MttVDD.
@@ -49,7 +32,7 @@ bool isVirtualOutput(const std::wstring& deviceName);
 bool sendPipeCommand(const std::wstring& command, std::string* response = nullptr);
 
 // Writes C:\VirtualDisplayDriver\vdd_settings.xml with the requested monitor count and custom resolution.
-bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error, int preferredHz = 0);
+bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error);
 
 // Ensures virtual display exists at the requested dimensions (applying hiDPI 2x pixel dimensions when requested).
 // Requires driver to be installed first.

@@ -12,7 +12,7 @@ set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${HERE}/../.." && pwd)"
-ENGINE=${ENGINE:-/tmp/opencode/tailremote-linux-A}
+ENGINE=${ENGINE:-/usr/local/tailremote}
 TRLINUX=${TRLINUX:-"${ROOT_DIR}/linux/build/trlinux"}
 WEBROOT=${WEBROOT:-"${ROOT_DIR}/web"}
 DCPEER_BIN=${DCPEER_BIN:-"${ROOT_DIR}/linux/build/dcpeer"}

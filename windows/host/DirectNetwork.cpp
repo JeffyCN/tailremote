@@ -7,6 +7,7 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 
@@ -62,86 +63,35 @@ std::string classifyInterface(const std::string& ip, const std::string& friendly
     return friendlyName.empty() ? "Network" : friendlyName;
 }
 
+int sortRank(const DirectInterface& item, ULONG ifType) {
+    const bool physicalLan = ifType == IF_TYPE_ETHERNET_CSMACD || ifType == IF_TYPE_IEEE80211;
+    if (item.label.starts_with("LAN") && physicalLan) return 0;
+    if (item.label.starts_with("LAN")) return 1;
+    if (item.label.starts_with("VPN")) return 2;
+    if (item.label.starts_with("Private")) return 3;
+    return 4;
+}
+
 } // namespace
-
-bool isLinkLocalDirectIPv4(std::string_view ip) {
-    return ip.starts_with("169.254.");
-}
-
-bool isExcludedDirectIPv4(std::string_view ip) {
-    return ip.starts_with("127.") ||
-           isLinkLocalDirectIPv4(ip) ||
-           ip.starts_with("198.18.") ||
-           ip.starts_with("198.19.");
-}
-
-int directInterfaceRank(const DirectInterface& item, uint32_t ifType, bool isHardware, bool hasGateway) {
-    const bool physicalLan = isHardware &&
-                             (ifType == IF_TYPE_ETHERNET_CSMACD || ifType == IF_TYPE_IEEE80211);
-    if (item.label.starts_with("LAN")) {
-        if (physicalLan) return hasGateway ? 0 : 1;
-        return hasGateway ? 2 : 3;
-    }
-    if (item.label.starts_with("VPN")) return 4;
-    if (item.label.starts_with("Private")) return 5;
-    return 6;
-}
 
 bool isValidDirectPort(int port) {
     return port >= 1024 && port <= 65535 && port != 7443 && port != 17581;
 }
 
-static constexpr char kCrockfordAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-static constexpr size_t kShortDirectTokenLen = 6;
-
 std::string generateDirectToken(std::string* err) {
-    uint8_t bytes[kShortDirectTokenLen]{};
+    uint8_t bytes[16]{};
     if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
         if (err) *err = "Failed to generate random token";
         return {};
     }
+    static constexpr char hex[] = "0123456789abcdef";
     std::string out;
-    out.reserve(kShortDirectTokenLen);
+    out.reserve(32);
     for (uint8_t b : bytes) {
-        out.push_back(kCrockfordAlphabet[b & 31]);
+        out.push_back(hex[b >> 4]);
+        out.push_back(hex[b & 0x0f]);
     }
     return out;
-}
-
-bool isShortDirectToken(std::string_view token) {
-    if (token.size() != kShortDirectTokenLen) return false;
-    for (char c : token) {
-        bool found = false;
-        for (size_t i = 0; i < 32; ++i) {
-            if (kCrockfordAlphabet[i] == c) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
-
-std::string normalizeShortDirectCandidate(std::string_view candidate) {
-    std::string out;
-    out.reserve(candidate.size());
-    for (unsigned char raw : candidate) {
-        if (raw == ' ' || raw == '\t' || raw == '\r' || raw == '\n' || raw == '-') continue;
-        unsigned char c = raw;
-        if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 32);
-        if (c == 'O') c = '0';
-        else if (c == 'I' || c == 'L') c = '1';
-        out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
-
-bool directTokenMatches(std::string_view candidate, std::string_view expected) {
-    if (isShortDirectToken(expected)) {
-        return constantTimeEqual(normalizeShortDirectCandidate(candidate), expected);
-    }
-    return constantTimeEqual(candidate, expected);
 }
 
 bool constantTimeEqual(std::string_view a, std::string_view b) {
@@ -173,16 +123,8 @@ bool saveDirectConfig(const DirectConfig& cfg, std::string* err) {
     }, err);
 }
 
-namespace {
-
-struct DirectInterfaceLists {
-    std::vector<DirectInterface> active;
-    std::vector<DirectInterface> linkLocal;
-};
-
-DirectInterfaceLists enumerateDirectInterfaces(bool collectLinkLocal) {
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                  GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+std::vector<DirectInterface> listDirectInterfaces() {
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     ULONG size = 16384;
     std::vector<uint8_t> buf(size);
     ULONG ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
@@ -199,7 +141,6 @@ DirectInterfaceLists enumerateDirectInterfaces(bool collectLinkLocal) {
         int rank;
     };
     std::vector<Ranked> items;
-    std::vector<Ranked> linkLocalItems;
     std::vector<std::string> seen;
 
     for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
@@ -208,16 +149,6 @@ DirectInterfaceLists enumerateDirectInterfaces(bool collectLinkLocal) {
         if (adapter->OperStatus != IfOperStatusUp) continue;
         if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
 
-        const bool hasGateway = adapter->FirstGatewayAddress != nullptr;
-        bool isHardware = false;
-        if (adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211) {
-            MIB_IF_ROW2 row{};
-            row.InterfaceLuid = adapter->Luid;
-            if (GetIfEntry2(&row) == NO_ERROR) {
-                isHardware = row.InterfaceAndOperStatusFlags.HardwareInterface != 0;
-            }
-        }
-
         std::string friendly = adapter->FriendlyName ? wideToUtf8(adapter->FriendlyName) : "";
         for (auto* ua = adapter->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
             if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
@@ -225,111 +156,55 @@ DirectInterfaceLists enumerateDirectInterfaces(bool collectLinkLocal) {
             char ipBuf[INET_ADDRSTRLEN]{};
             if (!InetNtopA(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
             std::string ip(ipBuf);
-            const bool linkLocal = isLinkLocalDirectIPv4(ip);
-            if (!linkLocal && isExcludedDirectIPv4(ip)) continue;
-            if (linkLocal && !collectLinkLocal) continue;
-            if (!insertUnique(seen, ip)) continue;
+            std::array<int, 4> octets{};
+            if (ip.starts_with("127.") || ip.starts_with("169.254.") ||
+                (parseIPv4(ip, octets) && octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) ||
+                !insertUnique(seen, ip)) continue;
 
             std::string kind = classifyInterface(ip, friendly, adapter->IfType);
             DirectInterface entry{friendly.empty() ? ip : friendly, ip, kind + " \xC2\xB7 " + ip};
-            if (linkLocal) {
-                const bool physical = isHardware &&
-                    (adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211);
-                linkLocalItems.push_back({std::move(entry), physical ? 0 : 1});
-            } else {
-                int rank = directInterfaceRank(entry, adapter->IfType, isHardware, hasGateway);
-                items.push_back({std::move(entry), rank});
-            }
+            int rank = sortRank(entry, adapter->IfType);
+            items.push_back({std::move(entry), rank});
         }
     }
 
-    auto sortRanked = [](std::vector<Ranked>& list) {
-        insertionSort(list.begin(), list.end(), [](const Ranked& a, const Ranked& b) {
-            if (a.rank != b.rank) return a.rank < b.rank;
-            if (a.iface.name != b.iface.name) return a.iface.name < b.iface.name;
-            return a.iface.address < b.iface.address;
-        });
-    };
-    sortRanked(items);
-    sortRanked(linkLocalItems);
+    insertionSort(items.begin(), items.end(), [](const Ranked& a, const Ranked& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        if (a.iface.name != b.iface.name) return a.iface.name < b.iface.name;
+        return a.iface.address < b.iface.address;
+    });
 
-    DirectInterfaceLists out;
-    out.active.reserve(items.size());
-    for (auto& item : items) out.active.push_back(std::move(item.iface));
-    out.linkLocal.reserve(linkLocalItems.size());
-    for (auto& item : linkLocalItems) out.linkLocal.push_back(std::move(item.iface));
+    std::vector<DirectInterface> out;
+    out.reserve(items.size());
+    for (auto& item : items) out.push_back(std::move(item.iface));
     return out;
 }
 
-} // namespace
-
-std::vector<DirectInterface> listDirectInterfaces() {
-    return enumerateDirectInterfaces(false).active;
-}
-
-static std::string normalizeMappedIPv4(const std::string& raw) {
-    std::string value = raw;
-    if (value.size() >= 2 && value.front() == '[' && value.back() == ']') {
-        value = value.substr(1, value.size() - 2);
-    }
-    if (value.size() > 7 && value[0] == ':' && value[1] == ':' && value[6] == ':') {
-        auto lower = [](unsigned char c) -> char {
-            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
-        };
-        if (lower(static_cast<unsigned char>(value[2])) == 'f' &&
-            lower(static_cast<unsigned char>(value[3])) == 'f' &&
-            lower(static_cast<unsigned char>(value[4])) == 'f' &&
-            lower(static_cast<unsigned char>(value[5])) == 'f') {
-            std::string tail = value.substr(7);
-            std::array<int, 4> parts{};
-            if (parseIPv4(tail, parts)) return tail;
-        }
-    }
-    return value;
-}
-
-std::string resolveDirectHostIP(const std::string& hostHeader,
-                                const std::string& clientIP,
-                                const std::vector<DirectInterface>& active,
-                                const std::vector<DirectInterface>& linkLocal) {
-    if (active.empty() && linkLocal.empty()) return {};
+std::string resolveDirectHostIP(const std::string& hostHeader, const std::string& clientIP) {
+    auto active = listDirectInterfaces();
+    if (active.empty()) return {};
 
     if (!hostHeader.empty()) {
-        std::string host = normalizeMappedIPv4(stripPort(hostHeader));
+        std::string host = stripPort(hostHeader);
         for (const auto& iface : active) {
             if (iface.address == host) return iface.address;
         }
-        if (isLinkLocalDirectIPv4(host)) {
-            for (const auto& iface : linkLocal) {
-                if (iface.address == host) return iface.address;
-            }
-        }
     }
-    const std::string normalizedClient = clientIP.empty() ? std::string{} : normalizeMappedIPv4(clientIP);
     std::array<int, 4> clientParts{};
-    if (!normalizedClient.empty() && parseIPv4(normalizedClient, clientParts)) {
-        const bool clientLinkLocal = (clientParts[0] == 169 && clientParts[1] == 254);
-        const auto& pool = clientLinkLocal ? linkLocal : active;
-        if (!pool.empty()) {
-            std::string prefix24 = std::to_string(clientParts[0]) + "." +
-                                   std::to_string(clientParts[1]) + "." +
-                                   std::to_string(clientParts[2]) + ".";
-            for (const auto& iface : pool) {
-                if (iface.address.starts_with(prefix24)) return iface.address;
-            }
-            std::string prefix16 = std::to_string(clientParts[0]) + "." +
-                                   std::to_string(clientParts[1]) + ".";
-            for (const auto& iface : pool) {
-                if (iface.address.starts_with(prefix16)) return iface.address;
-            }
+    if (!clientIP.empty() && parseIPv4(clientIP, clientParts)) {
+        std::string prefix24 = std::to_string(clientParts[0]) + "." +
+                               std::to_string(clientParts[1]) + "." +
+                               std::to_string(clientParts[2]) + ".";
+        for (const auto& iface : active) {
+            if (iface.address.starts_with(prefix24)) return iface.address;
+        }
+        std::string prefix16 = std::to_string(clientParts[0]) + "." +
+                               std::to_string(clientParts[1]) + ".";
+        for (const auto& iface : active) {
+            if (iface.address.starts_with(prefix16)) return iface.address;
         }
     }
-    return active.empty() ? std::string{} : active.front().address;
-}
-
-std::string resolveDirectHostIP(const std::string& hostHeader, const std::string& clientIP) {
-    auto lists = enumerateDirectInterfaces(true);
-    return resolveDirectHostIP(hostHeader, clientIP, lists.active, lists.linkLocal);
+    return active.front().address;
 }
 
 std::string directBaseURL(const std::string& ip, uint16_t port) {
@@ -337,17 +212,7 @@ std::string directBaseURL(const std::string& ip, uint16_t port) {
 }
 
 std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token) {
-    if (isShortDirectToken(token)) {
-        return "http://" + ip + ":" + std::to_string(port) + "/t/" + token;
-    }
     return "http://" + ip + ":" + std::to_string(port) + "/?token=" + token;
-}
-
-std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token) {
-    if (isShortDirectToken(token)) {
-        return "HTTP://" + ip + ":" + std::to_string(port) + "/T/" + token;
-    }
-    return directShareURL(ip, port, token);
 }
 
 void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::string& error, bool includeToken) {
@@ -364,7 +229,6 @@ void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::s
         if (includeToken && !cfg.token.empty()) {
             auto share = directShareURL(iface.address, cfg.port, cfg.token);
             row.set("shareUrl", share);
-            row.set("qrUrl", directQRURL(iface.address, cfg.port, cfg.token));
             shareUrls.push_back(std::move(share));
         }
     }

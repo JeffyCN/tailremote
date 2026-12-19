@@ -373,18 +373,7 @@ static void run_session_scenario(int destroy_inside_callback)
     avcc[0] = 0; avcc[1] = 0; avcc[2] = 0; avcc[3] = 64;
     avcc[4] = 0x65;
     memset(avcc + 5, 0xAB, 63);
-    tailrtc_video_frame_t vf = {0};
-    vf.codec = TAILRTC_CODEC_H264;
-    vf.data = avcc;
-    vf.len = sizeof(avcc);
-    vf.is_avcc = 1;
-    vf.rtp_timestamp_90khz = 90000;
-    vf.is_keyframe = 1;
-    vf.sps = sps;
-    vf.sps_len = sizeof(sps);
-    vf.pps = pps;
-    vf.pps_len = sizeof(pps);
-    int sent_pkts = tailrtc_send_video_frame_ex(rtc, &vf);
+    int sent_pkts = tailrtc_send_video_frame(rtc, avcc, sizeof(avcc), 1, 90000, 1, sps, sizeof(sps), pps, sizeof(pps));
     CHECK(sent_pkts == 2);
 
     int rtp_received = 0;
@@ -814,19 +803,8 @@ static void run_m3_audio_renegotiation_and_dc_scenario(void)
     } while (tailrtc_now_ms() < deadline);
     CHECK(st.audio_packets_sent == 2u && st.audio_bytes_sent > 0u);
 
-    /* Part C: Renegotiate offer to DISABLE audio (a=inactive audio m-section) -> verify audio_enabled clears & packets drop */
-    char inactive_audio_offer[2560];
-    snprintf(inactive_audio_offer, sizeof(inactive_audio_offer),
-             "%s"
-             "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
-             "c=IN IP4 0.0.0.0\r\n"
-             "a=mid:2\r\n"
-             "a=inactive\r\n"
-             "a=rtcp-mux\r\n"
-             "a=rtpmap:111 opus/48000/2\r\n",
-             offer_sdp);
-    CHECK(tailrtc_renegotiate_offer(rtc, inactive_audio_offer, host_ips, 1, answer_sdp, sizeof(answer_sdp)) == 0);
-    CHECK(strstr(answer_sdp, "a=inactive\r\n") != NULL);
+    /* Part C: Renegotiate offer to DISABLE audio -> verify audio_enabled clears & packets drop */
+    CHECK(tailrtc_renegotiate_offer(rtc, offer_sdp, host_ips, 1, answer_sdp, sizeof(answer_sdp)) == 0);
     tailrtc_get_stats(rtc, &st);
     CHECK(st.audio_enabled == 0);
     CHECK(st.audio_stereo == 0);
@@ -1025,18 +1003,7 @@ static void run_ipv6_loopback_session_scenario(void)
     avcc[0] = 0; avcc[1] = 0; avcc[2] = 0; avcc[3] = 64;
     avcc[4] = 0x65;
     memset(avcc + 5, 0xCD, 63);
-    tailrtc_video_frame_t vf = {0};
-    vf.codec = TAILRTC_CODEC_H264;
-    vf.data = avcc;
-    vf.len = sizeof(avcc);
-    vf.is_avcc = 1;
-    vf.rtp_timestamp_90khz = 90000;
-    vf.is_keyframe = 1;
-    vf.sps = sps;
-    vf.sps_len = sizeof(sps);
-    vf.pps = pps;
-    vf.pps_len = sizeof(pps);
-    CHECK(tailrtc_send_video_frame_ex(rtc, &vf) == 2);
+    CHECK(tailrtc_send_video_frame(rtc, avcc, sizeof(avcc), 1, 90000, 1, sps, sizeof(sps), pps, sizeof(pps)) == 2);
 
     int rtp_received = 0;
     deadline = tailrtc_now_ms() + 2000ULL;

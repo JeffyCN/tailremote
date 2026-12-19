@@ -48,7 +48,7 @@ static pid_t start_xvfb(const char *display, int w, int h) {
         char geom[64];
         snprintf(geom, sizeof(geom), "%dx%dx24", w, h);
         /* close stdout/stderr to keep test output clean */
-        int fd = open("/tmp/opencode/tailremote-linux-B/xvfb.log", O_WRONLY|O_CREAT|O_TRUNC, 0644);
+        int fd = open("/tmp/tailremote-test/xvfb.log", O_WRONLY|O_CREAT|O_TRUNC, 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
         execlp("Xvfb", "Xvfb", display, "-screen", "0", geom, "-nolisten", "tcp", (char *)NULL);
         _exit(127);
@@ -344,7 +344,7 @@ int main(void) {
     if (m) { tr_media_stop(m); tr_media_destroy(m); m = NULL; }
 
     /* 7) Write AnnexB file */
-    const char *out_path = "/tmp/opencode/tailremote-linux-B/linux/out.h264";
+    const char *out_path = "/tmp/tailremote-test/linux/out.h264";
     FILE *fp = fopen(out_path, "wb");
     if (fp) {
         fwrite(col.buf, 1, col.len, fp);

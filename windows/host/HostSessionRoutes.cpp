@@ -1,13 +1,10 @@
-#include "transfer/DropTargetProbe.h"
 #include "HostInternal.h"
 #include "Service.h"
 #include "WinFs.h"
 #include <objbase.h>
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 
 namespace tv::host_detail {
 namespace {
@@ -37,43 +34,15 @@ bool parseBitrateLimit(JsonVal body, int& out, std::string* err = nullptr) {
     out = int(std::clamp(value.num(), 1., 50.)) * 1000000;
     return true;
 }
-bool parseFiniteDouble(const std::string& raw, double& out) {
-    if (raw.empty()) return false;
-    char* end = nullptr;
-    double v = std::strtod(raw.c_str(), &end);
-    if (!end || end == raw.c_str() || *end != '\0' || !std::isfinite(v)) return false;
-    out = v;
-    return true;
-}
-
-RECT resolveDisplayBounds(const std::string& displayId) {
-    auto list = displays();
-    if (!displayId.empty()) {
-        for (const auto& d : list) {
-            if (d.id == displayId) return d.bounds;
-        }
-    }
-    for (const auto& d : list) {
-        if (d.primary) return d.bounds;
-    }
-    if (!list.empty()) return list.front().bounds;
-    return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-}
 } // namespace
 
-void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
-    auto& test = state.test;
-    auto& local = state.local;
-    auto& available = state.available;
-    auto& mutex = state.mutex;
-    auto& net = state.net;
-    auto& rtc = state.rtc;
-    auto& transfer = state.transfer;
-    auto& sessions = state.sessions;
-    auto& directCfg = state.directCfg;
-    auto& lastSessionError = state.lastSessionError;
-    auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
-    auto& idleSince = state.idleSince;
+void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
+                           const std::function<bool(const Req&)>& local,
+                           const std::function<std::vector<Display>()>& available,
+                           std::mutex& mutex, Tailnet& net, Rtc& rtc, Transfer& transfer,
+                           SessionMap& sessions, DirectConfig& directCfg,
+                           std::string& lastSessionError, uint64_t& lastSessionErrorAtMs,
+                           std::optional<std::chrono::steady_clock::time_point>& idleSince) {
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
     auto control = [&, ownerOf](const Req& r, Res& res){
         std::vector<std::shared_ptr<Session>> kicked;
@@ -122,30 +91,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!offer["displayID"].isString()) return replyError(res, "Missing displayID", 400);
         const auto displayID = offer.str("displayID");
         const bool showCursor = offer.boolean("showCursor", false);
-        std::string clientId;
-        if (offer["clientId"].isString()) {
-            clientId = offer.str("clientId");
-            const auto first = clientId.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos) {
-                clientId.clear();
-            } else {
-                const auto last = clientId.find_last_not_of(" \t\r\n");
-                clientId = clientId.substr(first, last - first + 1);
-                if (clientId.size() > 64) clientId.resize(64);
-            }
-        }
-        auto survivingSessions = [&]() -> size_t {
-            if (clientId.empty()) return sessions.size();
-            size_t count = 0;
-            for (const auto& [sid, active] : sessions) {
-                if (active.clientId == clientId) ++count;
-            }
-            return count;
-        };
         Display targetDisplay{};
         {
             std::lock_guard lock(mutex);
-            if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
+            if (sessions.size() >= 8) return replyError(res, "Host session limit reached", 429);
             if (isDirect) {
                 if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
                     return replyError(res, "Authentication required.", 401);
@@ -165,7 +114,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if(d==outputs.end()) return replyError(res, "Display unavailable", 404);
             targetDisplay = *d;
         }
-        // Construct Session outside `mutex`.
+        // Construct Session outside `mutex` so capture/encoder init never stalls HTTP handlers.
         std::shared_ptr<Session> session = std::make_shared<Session>(rtc, targetDisplay, fps, cap, showCursor);
         if (!session->valid()) {
             return replyError(res, "TailRTC initialization failed", 400);
@@ -174,14 +123,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         const char* rejectMsg = nullptr;
         {
             std::lock_guard lock(mutex);
-            if (survivingSessions() >= 8) {
+            if (sessions.size() >= 8) {
                 rejectStatus = 429;
                 rejectMsg = "Host session limit reached";
             } else if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
-                sessions.emplace(key, Active{owner, ip, clientId, isDirect, session});
+                sessions.emplace(key, Active{owner, targetDisplay.id, ip, isDirect, session});
                 idleSince.reset();
             }
         }
@@ -194,7 +143,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 std::lock_guard lock(mutex);
                 sessions.erase(key);
                 lastSessionError = msg;
-                state.lastSessionErrorCode.clear();
                 lastSessionErrorAtMs = GetTickCount64();
             }
             return replyError(res, msg, 400);
@@ -213,52 +161,17 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!offer["sdp"].isString()) return failOffer("Missing sdp");
         std::string codec = offer.str("codec");
         std::string preferred = offer.str("preferredCodec");
-        int hevcLevel = 0;
-        if (offer["hevcLevel"].isInt()) {
-            const int lvl = static_cast<int>(offer["hevcLevel"].i64());
-            if (isValidHevcLevel(lvl)) hevcLevel = lvl;
-        }
-        int maxWidth = 0;
-        int maxHeight = 0;
-        if (offer["maxWidth"].isInt() && offer["maxHeight"].isInt()) {
-            const int64_t mw = offer["maxWidth"].i64();
-            const int64_t mh = offer["maxHeight"].i64();
-            if (mw >= 320 && mh >= 320 && mw <= 16384 && mh <= 16384) {
-                maxWidth = static_cast<int>(mw);
-                maxHeight = static_cast<int>(mh);
-            }
-        }
-        const bool hdr = offer.boolean("hdr", false);
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr,
-                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
+        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr, codec, preferred, isDirect)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
-        std::vector<std::shared_ptr<Session>> displaced;
-        {
+        if (isDirect) {
             std::lock_guard lock(mutex);
-            if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
+            if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token) ||
+                sessions.find(key) == sessions.end()) {
                 sessions.erase(key);
                 return replyError(res, "Authentication required.", 401);
             }
-            if (sessions.find(key) == sessions.end()) {
-                return replyError(res, isDirect ? "Authentication required." : "Session closed", isDirect ? 401 : 404);
-            }
-            if (!clientId.empty()) {
-                for (auto it = sessions.begin(); it != sessions.end(); ) {
-                    if (it->first != key && it->second.clientId != clientId) {
-                        displaced.push_back(std::move(it->second.session));
-                        it = sessions.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-        }
-        if (!displaced.empty()) {
-            const std::string msg = "session-replaced";
-            for (const auto& s : displaced) s->sendMessage(msg);
-            displaced.clear();
         }
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
@@ -286,10 +199,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                     }
                 }
             }
-            if (r.method == "DELETE") {
-                recordSessionDiagLocked(state, session->diagnostics());
-                sessions.erase(i);
-            }
+            if (r.method == "DELETE") sessions.erase(i);
         }
         if (r.method == "DELETE") return replyEmpty(res);
         if (r.method == "POST" && r.path.ends_with("/stream")) {
@@ -345,6 +255,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 return replyError(res, session->expired() ? "Session closed" : "Could not switch display",
                                   session->expired() ? 404 : 500);
             }
+            {
+                std::lock_guard lock(mutex);
+                if (auto i = sessions.find(r.segment); i != sessions.end() && i->second.session == session) {
+                    i->second.displayID = session->currentDisplayId();
+                }
+            }
             return replyEmpty(res);
         }
         if (r.method == "POST") {
@@ -370,47 +286,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                   .set("targetBitrate", s.targetBitrate)
                   .set("maxBitrate", s.maxBitrate)
                   .set("captureFps", s.captureFps.load())
-                  .set("hdr", s.hdr)
                   .set("totalEncodeTime", s.seconds)
                   .set("error", s.error);
-        if (!s.errorCode.empty()) doc.root().set("errorCode", s.errorCode);
         if (!networkPath.empty()) doc.root().set("networkPath", networkPath);
         reply(res, doc);
     };
-    auto handleDropTarget = [&transfer](double normX, double normY, const std::string& displayId, Res& res) {
-        if (!std::isfinite(normX) || !std::isfinite(normY)) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        const RECT bounds = resolveDisplayBounds(displayId);
-        auto probed = probeDropTarget(normX, normY, bounds);
-        if (probed.kind == "folder" && !probed.path.empty()) {
-            transfer.registerProbedFolder(probed.path);
-        }
-        auto doc = MutJsonDoc::object();
-        doc.root().set("kind", probed.kind)
-                  .set("label", probed.label)
-                  .set("pasteShortcut", "Ctrl+V");
-        if (!probed.path.empty()) doc.root().set("path", probed.path);
-        reply(res, doc);
-    };
-    srv.Get("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
-        double normX = 0.0, normY = 0.0;
-        if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
-            !parseFiniteDouble(r.get_param_value("y"), normY)) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        handleDropTarget(normX, normY, r.get_param_value("display"), res);
-    });
-    srv.Post("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
-        auto bodyDoc = parseBody(r.body);
-        if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
-        auto body = bodyDoc.root();
-        if (!body["x"].isNum() || !body["y"].isNum()) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        const std::string displayId = body["display"].isString() ? body.str("display") : "";
-        handleDropTarget(body.num("x"), body.num("y"), displayId, res);
-    });
     srv.Get("/api/clipboard", [&](const Req&, Res& res){
         auto doc = MutJsonDoc::object();
         doc.root().set("text", transfer.clipboardText());
@@ -426,40 +306,19 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         bool ok = false;
         if (body["html"].isString()) {
             ok = transfer.setClipboardHtml(body.str("html"), body["text"].isString() ? body.str("text") : "", &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            replyEmpty(res);
-            return;
-        }
-        if (body["text"].isString()) {
+        } else if (body["text"].isString()) {
             ok = transfer.setClipboardText(body.str("text"), &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            replyEmpty(res);
-            return;
-        }
-        if (body["files"].isArray()) {
+        } else if (body["files"].isArray()) {
             std::vector<std::string> files;
             body["files"].forEachArray([&](JsonVal item) {
                 if (item.isString()) files.push_back(item.str());
             });
             ok = transfer.setClipboardFiles(files, &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            if (body.boolean("paste", false) && body["x"].isNum() && body["y"].isNum()) {
-                const double normX = body.num("x");
-                const double normY = body.num("y");
-                const std::string displayId = body["display"].isString() ? body.str("display") : "";
-                bool pasted = false;
-                if (std::isfinite(normX) && std::isfinite(normY)) {
-                    pasted = pasteAtDropPoint(normX, normY, resolveDisplayBounds(displayId));
-                }
-                auto doc = MutJsonDoc::object();
-                doc.root().set("pasted", pasted);
-                reply(res, doc);
-                return;
-            }
-            replyEmpty(res);
-            return;
+        } else {
+            return replyError(res, "Expected clipboard text, html, or files", 400);
         }
-        return replyError(res, "Expected clipboard text, html, or files", 400);
+        if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
+        replyEmpty(res);
     });
     srv.Post("/api/files/upload", [&](const Req& r, Res& res, const http::ContentReader& reader){
         std::string filename = r.get_header_value("X-Filename");
@@ -470,14 +329,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         for (auto& c : entryType) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         std::string destination = r.get_header_value("X-Destination");
         for (auto& c : destination) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (destination != "desktop" && destination != "clipboard" && destination != "folder") destination = "downloads";
-        std::string destinationPath = r.get_header_value("X-Destination-Path");
+        if (destination != "desktop" && destination != "clipboard") destination = "downloads";
         Transfer::UploadFile upload;
         std::string uploadErr;
         int uploadStatus = 500;
         if (entryType == "directory") {
             reader([](const char*, size_t) { return true; });
-            if (!transfer.createUploadDirectory(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
+            if (!transfer.createUploadDirectory(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus)) {
                 replyError(res, uploadErr.empty() ? "Could not create destination directory" : uploadErr, uploadStatus);
                 return;
             }
@@ -493,15 +351,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             reply(res, doc);
             return;
         }
-        if (!transfer.createUploadFile(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
+        if (!transfer.createUploadFile(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus)) {
             replyError(res, uploadErr.empty() ? "Could not create destination file" : uploadErr, uploadStatus);
             return;
         }
-        struct FolderLeaseGuard {
-            const Transfer* t;
-            std::wstring key;
-            ~FolderLeaseGuard() { if (t && !key.empty()) t->releaseProbedFolderLease(key); }
-        } folderLeaseGuard{&transfer, upload.folderLeaseKey};
         uint64_t bytes = 0;
         bool writeOk = true;
         bool ok = reader([&](const char* data, size_t len) {
@@ -524,7 +377,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             return true;
         });
         if (!ok || !writeOk) {
-            // Delete via the open file handle before closing.
+            // Delete the exact open handle before closing (avoids path-based deletion as LocalSystem).
             FILE_DISPOSITION_INFO disp{TRUE};
             SetFileInformationByHandle(upload.handle, FileDispositionInfo, &disp, sizeof(disp));
             CloseHandle(upload.handle);
@@ -545,12 +398,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     });
     srv.Get("/api/files/download", [&](const Req& r, Res& res){
         auto token = r.get_param_value("token");
-        auto opened = token.empty() ? std::nullopt : transfer.openDownload(token);
-        if (!opened) return replyError(res, "File is no longer available.", 404);
-        if (!res.file(opened->handle, "application/octet-stream"))
+        auto entry = token.empty() ? std::nullopt : transfer.lookupDownload(token);
+        if (!entry) return replyError(res, "File is no longer available.", 404);
+        if (!res.file(entry->path, "application/octet-stream"))
             return replyError(res, "File is no longer available.", 404);
         std::string ascii, encoded;
-        for (unsigned char c : opened->name) {
+        for (unsigned char c : entry->name) {
             ascii.push_back((c >= 32 && c < 127 && c != '"' && c != '\\') ? static_cast<char>(c) : '_');
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                 c == '-' || c == '_' || c == '.' || c == '~') {

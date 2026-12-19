@@ -1,3 +1,12 @@
+## [2.3.1-easytier.1] - 2026-12-20 (JeffyCN Fork)
+
+### Added
+- Add `deploy/proxy/easytier_gateway.py` and `files_ui.html`: EasyTier CIDR-gated HTTPS portal, zero-token reverse proxy for Windows/Linux hosts, and SFTP file hub with protected-path guards.
+- Add `linux/` (`trlinux`) headless X11/Xvfb host and hardened deployment templates (`deploy/linux/`, `deploy/windows/`, `deploy/proxy/`).
+
+### Changed
+- Adapt web UI assets for reverse-proxy gateway deployment and parameterize overlay bind/CIDR addresses.
+
 # Changelog
 
 All notable changes to TailRemote are documented in this file.

@@ -1,6 +1,5 @@
 #include "tailrtc_internal.h"
 
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -10,12 +9,10 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 #else
-#include <errno.h>
 #include <fcntl.h>
-#include <strings.h>
 #include <sys/time.h>
 #if !defined(__APPLE__)
-#include <sys/random.h>
+#include <mbedtls/entropy.h>
 #endif
 #endif
 
@@ -97,6 +94,21 @@ uint64_t tailrtc_now_unix_us(void)
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 #endif
+
+int tailrtc_random_bytes(uint8_t *out, size_t len)
+{
+#if defined(_WIN32)
+    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
+#elif defined(__APPLE__)
+    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
+#else
+    mbedtls_entropy_context ent;
+    mbedtls_entropy_init(&ent);
+    int rc = mbedtls_entropy_func(&ent, out, len);
+    mbedtls_entropy_free(&ent);
+    return (rc == 0) ? 0 : -1;
+#endif
+}
 
 static int random_alnum(char *out, size_t count)
 {
@@ -425,14 +437,6 @@ void tailrtc_set_preferred_codec(tailrtc_t *rtc, const char *codec)
     rtc->preferred_codec[n] = '\0';
 }
 
-void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled)
-{
-    if (!rtc) {
-        return;
-    }
-    rtc->prefer_h265_main10 = enabled ? 1 : 0;
-}
-
 void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled)
 {
     if (!rtc) {
@@ -473,10 +477,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     }
 
     const char *pref = rtc->preferred_codec[0] ? rtc->preferred_codec : NULL;
-    if (rtc->prefer_h265_main10 && pref &&
-        (strcasecmp(pref, "H265") == 0 || strcasecmp(pref, "HEVC") == 0)) {
-        pref = "H265-MAIN10";
-    }
     if (tailrtc_sdp_parse_offer_ex(offer_sdp, pref, &rtc->offer) != 0) {
         return -3;
     }
@@ -533,8 +533,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
 
     atomic_store_explicit(&rtc->video_enabled, offer_video_send_enabled(&rtc->offer), memory_order_release);
 
-    int audio_enabled = tailrtc_sdp_audio_send_enabled(&rtc->offer);
-    if (audio_enabled) {
+    if (rtc->offer.has_audio && rtc->offer.audio_pt > 0) {
         atomic_store_explicit(&rtc->audio_pt, rtc->offer.audio_pt, memory_order_release);
         atomic_store_explicit(&rtc->audio_stereo, rtc->offer.audio_stereo, memory_order_release);
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
@@ -586,7 +585,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     ap.video_ssrc = rtc->video_ssrc;
     ap.rtx_ssrc = rtc->rtx_ssrc;
     ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
+    ap.accept_audio = rtc->offer.has_audio ? 1 : 0;
     ap.accept_application = rtc->offer.has_application ? 1 : 0;
     ap.sdp_version = rtc->sdp_version;
     ap.local_port = rtc->local_port;
@@ -600,6 +599,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     tailrtc_mutex_lock(&rtc->stats_lock);
     rtc->negotiated_codec = rtc->offer.video_codec;
     rtc->negotiated_video_pt = rtc->offer.video_pt;
+    rtc->negotiated_h264_pt = rtc->offer.h264_pt;
     rtc->negotiated_rtx_pt = rtc->offer.rtx_pt;
     rtc->negotiated_twcc_ext_id = rtc->offer.twcc_ext_id;
     rtc->available_outgoing_bitrate_bps = rtc->bwe.target_bps;
@@ -610,7 +610,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     memcpy(rtc->negotiated_fmtp,
            rtc->offer.video_fmtp,
            sizeof(rtc->negotiated_fmtp));
-    rtc->negotiated_h265_profile_id = rtc->offer.h265_profile_id;
     tailrtc_mutex_unlock(&rtc->stats_lock);
 
     rtc->has_offer = 1;
@@ -633,9 +632,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     }
 
     const char *pref = rtc->offer.has_video
-        ? (rtc->offer.video_codec == TAILRTC_CODEC_H265
-            ? (rtc->offer.h265_profile_id == 2 ? "H265-MAIN10" : "H265")
-            : "H264")
+        ? (rtc->offer.video_codec == TAILRTC_CODEC_H265 ? "H265" : "H264")
         : (rtc->preferred_codec[0] ? rtc->preferred_codec : NULL);
     tailrtc_sdp_offer_t new_offer;
     if (tailrtc_sdp_parse_offer_ex(offer_sdp, pref, &new_offer) != 0) {
@@ -656,7 +653,6 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     memcpy(new_offer.h264_profile_level_id, rtc->offer.h264_profile_level_id,
            sizeof(new_offer.h264_profile_level_id));
     memcpy(new_offer.video_fmtp, rtc->offer.video_fmtp, sizeof(new_offer.video_fmtp));
-    new_offer.h265_profile_id = rtc->offer.h265_profile_id;
     new_offer.playout_delay_ext_id = rtc->offer.playout_delay_ext_id;
     new_offer.twcc_ext_id = rtc->offer.twcc_ext_id;
     new_offer.fb_nack = rtc->offer.fb_nack;
@@ -666,7 +662,6 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
 
     rtc->sdp_version++;
 
-    int audio_enabled = tailrtc_sdp_audio_send_enabled(&new_offer);
     tailrtc_sdp_answer_params_t ap;
     memset(&ap, 0, sizeof(ap));
     ap.offer = &new_offer;
@@ -677,7 +672,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     ap.video_ssrc = rtc->video_ssrc;
     ap.rtx_ssrc = rtc->rtx_ssrc;
     ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
+    ap.accept_audio = new_offer.has_audio ? 1 : 0;
     ap.accept_application = (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0;
     ap.sdp_version = rtc->sdp_version;
     ap.local_port = rtc->local_port;
@@ -698,7 +693,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
 
     atomic_store_explicit(&rtc->video_enabled, offer_video_send_enabled(&new_offer), memory_order_release);
 
-    if (audio_enabled) {
+    if (new_offer.has_audio && new_offer.audio_pt > 0) {
         atomic_store_explicit(&rtc->audio_pt, new_offer.audio_pt, memory_order_release);
         atomic_store_explicit(&rtc->audio_stereo, new_offer.audio_stereo, memory_order_release);
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
@@ -749,6 +744,7 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
     out->available_outgoing_bitrate_bps = rtc->available_outgoing_bitrate_bps;
     out->target_bitrate_bps = rtc->target_bitrate_bps;
     out->negotiated_codec = rtc->negotiated_codec;
+    out->negotiated_h264_pt = rtc->negotiated_h264_pt;
     out->negotiated_video_pt = rtc->negotiated_video_pt;
     out->negotiated_rtx_pt = rtc->negotiated_rtx_pt;
     out->negotiated_twcc_ext_id = rtc->negotiated_twcc_ext_id;
@@ -756,7 +752,6 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
            sizeof(out->negotiated_profile_level_id));
     memcpy(out->negotiated_fmtp, rtc->negotiated_fmtp,
            sizeof(out->negotiated_fmtp));
-    out->negotiated_h265_profile_id = rtc->negotiated_h265_profile_id;
     tailrtc_mutex_unlock(&rtc->stats_lock);
 }
 

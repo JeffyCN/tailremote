@@ -14,7 +14,7 @@ enum class Key {
     // Tray & general
     AppTitle,
     TrayOpen,
-    TrayUpdateAvailableFmt, // "Update Available (v{version})…"
+    TrayCheckUpdates,
     TrayQuit,
 
     // Panel header & status
@@ -54,7 +54,6 @@ enum class Key {
     DeviceLastSeenOnline,
     DeviceConnectBtn,
     DeviceConnected,
-    DeviceControlling,
     DeviceShowBtn,
     DeviceAccessibleOnlineFmt,   // "Connect to {name}, online"
     DeviceAccessibleLastSeenFmt, // "Connect to {name}, last seen online"
@@ -73,8 +72,6 @@ enum class Key {
     UpdateDownloading,
     UpdateVerifying,
     UpdateInstalling,
-    UpdateNowBtn,
-    UpdateLaterBtn,
 
     // Virtual Display UI
     VddAddMenu,
@@ -116,13 +113,6 @@ enum class Key {
     DeviceOffline,
     DeviceWakeBtn,
     DeviceWakeSentViaFmt,
-    DeviceWakeNoRelay,
-    DeviceWakeFailed,
-
-    TimeJustNow,
-    TimeMinAgoFmt,
-    TimeHourAgoFmt,
-    TimeDayAgoFmt,
 
     // English-only technical errors (non-English tables omit these and fall back to kEn)
     DirectStatusNoInterface,
@@ -138,6 +128,7 @@ enum class Key {
     VddFailedBodyFmt, // "Could not set up virtual display: {error}"
     AiDirectFailed,
     AiTailscaleFailed,
+    DeviceWakeFailed,
 
     Count
 };

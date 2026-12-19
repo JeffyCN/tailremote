@@ -1,6 +1,5 @@
 #include "HostInternal.h"
 #include "DisplayModes.h"
-#include "media/DesktopSync.h"
 #include "Service.h"
 #include "VirtualDisplay.h"
 #include "WakeOnLAN.h"
@@ -164,24 +163,16 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s) {
     }
 }
 
-void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
-    auto& test = state.test;
-    auto& physicalModes = state.physicalModes;
-    auto& web = state.web;
-    auto& local = state.local;
-    auto& available = state.available;
-    auto& mutex = state.mutex;
-    auto& net = state.net;
-    auto& rtc = state.rtc;
-    auto& transfer = state.transfer;
-    auto& updaterMgr = state.updaterMgr;
-    auto& sessions = state.sessions;
-    auto& directCfg = state.directCfg;
-    auto& directError = state.directError;
-    auto& lastSessionError = state.lastSessionError;
-    auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
-    auto& restorePending = state.restorePending;
-    auto& idleSince = state.idleSince;
+void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
+                          const bool& physicalModes, const std::wstring& web,
+                          const std::function<bool(const Req&)>& local,
+                          const std::function<std::vector<Display>()>& available,
+                          std::mutex& mutex, Tailnet& net, Rtc& rtc, Transfer& transfer,
+                          updater::RemoteManager& updaterMgr,
+                          SessionMap& sessions, DirectConfig& directCfg,
+                          std::string& directError, std::string& lastSessionError,
+                          uint64_t& lastSessionErrorAtMs, bool& restorePending,
+                          std::optional<std::chrono::steady_clock::time_point>& idleSince) {
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
     auto writeLanList = [](MutJsonVal arr, const std::vector<LanInterface>& lans) {
         for (const auto& iface : lans) {
@@ -205,6 +196,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         doc.root().set("service", "tailremote")
                   .set("name", deviceName())
                   .set("deviceType", deviceType())
+                  .set("language", resolvedLanguage())
                   .set("viewing", viewing);
         if (!isDirect) {
             writeLanList(doc.root().addArr("lan"), wol::activeLanInterfaces());
@@ -215,11 +207,14 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto doc = MutJsonDoc::object();
         auto payload = doc.root();
         const bool hostLocal = !isDirect && local(r);
+        const std::string langPref = languagePreference();
+        const std::string langResolved = resolvedLanguage();
         auto outputs = available();
         std::lock_guard lock(mutex);
         payload.set("name", deviceName())
                .set("platform", "windows")
                .set("deviceType", deviceType())
+               .set("language", langResolved)
                .set("url", net.authority.empty() ? std::string() : "https://" + net.authority)
                .set("screenRecording", !outputs.empty())
                .set("accessibility", true);
@@ -239,19 +234,22 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("refreshRate", d.refreshRate).set("primary", d.primary).set("isVirtual", false)
                .set("gpu", d.gpu).set("hdr", d.hdr);
         }
-        const auto vddState = vdd::queryDriverState();
         payload.set("connections", static_cast<uint64_t>(sessions.size()))
                .set("networkError", net.error)
                .set("launchAtLogin", launchAtLogin())
                .set("remoteUnlock", serviceInstalled())
                .set("displayModes", physicalModes)
                .set("virtualDisplays", physicalModes)
-               .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
-               .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
+               .set("virtualDisplayDriverInstalled", vdd::isDriverInstalled());
         auto sessArr = payload.addArr("sessions");
         for (const auto& [sid, active] : sessions) {
             auto d = active.session->diagnostics();
-            recordSessionDiagLocked(state, d);
+            if (!d.error.empty()) {
+                lastSessionError = d.error;
+                lastSessionErrorAtMs = GetTickCount64();
+            } else if (d.connectedAtMs > lastSessionErrorAtMs) {
+                lastSessionError.clear();
+            }
             auto item = sessArr.pushObj();
             item.set("id", sid)
                 .set("direct", active.direct)
@@ -267,7 +265,6 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (!active.direct) {
                 for (const auto& peer : net.peers) {
                     if (std::find(peer.ips.begin(), peer.ips.end(), active.owner) != peer.ips.end()) {
-                        if (!peer.id.empty()) item.set("peerId", peer.id);
                         if (!peer.curAddr.empty()) item.set("networkPath", "direct");
                         else if (!peer.relay.empty()) item.set("networkPath", "relay:" + peer.relay);
                         break;
@@ -275,19 +272,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 }
             }
         }
-        if (state.lastSessionErrorCode == "session-locked" && !isCurrentProcessSessionLocked()) {
-            state.lastSessionErrorCode.clear();
-        }
         if (!lastSessionError.empty()) {
             payload.set("lastSessionError", lastSessionError);
-        }
-        if (!state.lastSessionErrorCode.empty()) {
-            payload.set("lastSessionErrorCode", state.lastSessionErrorCode);
-        }
-        if (vddState != vdd::DriverState::NotInstalled) {
-            state.lastVddInstallError.clear();
-        } else if (!state.lastVddInstallError.empty()) {
-            payload.set("lastVddInstallError", state.lastVddInstallError);
         }
         if (serviceInstalled()) {
             auto childExit = lastServiceChildExit();
@@ -302,26 +288,21 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             auto cached = wol::loadCachedPeers();
             if (!cached.empty()) {
                 struct WakeableRow {
-                    std::string id, name, deviceType, mac, broadcast, subnet, lastSeen;
+                    std::string id, name, deviceType, mac, broadcast, subnet;
                 };
                 std::vector<WakeableRow> wakeable;
                 for (const auto& entry : cached) {
                     bool isOnline = false;
-                    std::string lastSeen;
                     for (const auto& p : net.peers) {
                         if (p.id == entry.id || (!entry.dns.empty() && p.dns == entry.dns)) {
-                            if (p.online) {
-                                isOnline = true;
-                            } else {
-                                lastSeen = p.lastSeen;
-                            }
+                            isOnline = true;
                             break;
                         }
                     }
                     if (isOnline) continue;
                     for (const auto& iface : entry.lan) {
                         if (wol::matchesSubnet(localLans, iface.subnet, iface.ip)) {
-                            wakeable.push_back({entry.id, entry.name, entry.deviceType, iface.mac, iface.broadcast, iface.subnet, std::move(lastSeen)});
+                            wakeable.push_back({entry.id, entry.name, entry.deviceType, iface.mac, iface.broadcast, iface.subnet});
                             break;
                         }
                     }
@@ -339,13 +320,13 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                            .set("broadcast", w.broadcast)
                            .set("subnet", w.subnet);
                         if (!w.deviceType.empty()) row.set("deviceType", w.deviceType);
-                        if (!w.lastSeen.empty() && w.lastSeen.rfind("0001-", 0) != 0) row.set("lastSeen", w.lastSeen);
                     }
                 }
             }
         }
         if (hostLocal) {
-            payload.set("skippedUpdateVersion", skippedUpdateVersion());
+            payload.set("languagePreference", langPref)
+                   .set("skippedUpdateVersion", skippedUpdateVersion());
         }
         return doc;
     };
@@ -509,46 +490,26 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if(!ok) return replyError(res, "This monitor does not support that resolution at a compatible refresh rate.", 422);
         restorePending=true;
         idleSince.reset();
-        const std::string beforeId = d->id;
         auto before=list;
         list=available();
         const auto initiator=body.str("sessionID");
         const auto reqOwner=ownerOf(r);
         std::vector<std::shared_ptr<Session>> toNotify;
-        std::shared_ptr<Session> initiatorToSwitch;
-        std::string expectedDisplayId;
-        Display switchedDisplay{};
         auto responseDoc = MutJsonDoc::object();
         {
-            d=findDisplay();
-            if(d==list.end()) return replyError(res, "Display disconnected", 404);
             for(const auto& [key,active]:sessions) {
-                const auto activeDisplayId = active.session->currentDisplayId();
-                auto matches=[&](auto& disp){return disp.id==activeDisplayId;};
+                if(key==initiator && active.owner==reqOwner) continue;
+                auto matches=[&](auto& d){return d.id==active.displayID;};
                 auto old=std::find_if(before.begin(),before.end(),matches);
-                if(key==initiator && active.owner==reqOwner &&
-                   (activeDisplayId==d->id || activeDisplayId==beforeId)) {
-                    const bool idChanged = activeDisplayId != d->id;
-                    if(idChanged || old==before.end() ||
-                       !EqualRect(&old->bounds,&d->bounds) || old->refreshRate!=d->refreshRate) {
-                        initiatorToSwitch=active.session;
-                        expectedDisplayId=activeDisplayId;
-                        switchedDisplay=*d;
-                    }
-                    continue;
-                }
                 auto next=std::find_if(list.begin(),list.end(),matches);
                 if(old!=before.end() && next!=list.end() && !EqualRect(&old->bounds,&next->bounds))
                     toNotify.push_back(active.session);
             }
+            d=findDisplay();
+            if(d==list.end()) return replyError(res, "Display disconnected", 404);
             modes::writeRow(responseDoc.root(), *d);
         }
         lock.unlock();
-        if (initiatorToSwitch &&
-            !initiatorToSwitch->switchDisplay(switchedDisplay, std::nullopt, std::nullopt,
-                                              std::nullopt, expectedDisplayId)) {
-            responseDoc.root().set("reconnectRequired", true);
-        }
         for (const auto& s : toNotify) s->displayChanged();
         reply(res, responseDoc);
     };
@@ -575,15 +536,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 int pxH = std::clamp(reqH * (hiDPI ? 2 : 1), 480, 2880) & ~1;
                 auto inst = vdd::downloadAndInstallDriverSilent(pxW, pxH, true);
                 if (!inst.ok) {
-                    {
-                        std::lock_guard lock(mutex);
-                        state.lastVddInstallError = inst.detail.empty() ? inst.error : inst.detail;
-                    }
                     return replyError(res, inst.error.empty() ? "Could not install Virtual Display Driver." : inst.error, 500);
-                }
-                {
-                    std::lock_guard lock(mutex);
-                    state.lastVddInstallError.clear();
                 }
                 auto list = available();
                 auto d = std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); });
@@ -642,7 +595,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     });
     srv.Get("/api/displays/{id}/modes",displayModeRoute);
     srv.Post("/api/displays/{id}/mode",displayModeRoute);
-    registerSessionRoutes(srv, isDirect, state);
+    registerSessionRoutes(srv, isDirect, test, local, available, mutex, net, rtc, transfer,
+                          sessions, directCfg, lastSessionError, lastSessionErrorAtMs, idleSince);
     srv.Get("/icon-180.png", [web](const Req&, Res& res){
         if (res.file(fs::join(web, L"icon-180.png"), "image/png")) return;
         auto png = cachedAppleTouchIconPng();
@@ -655,9 +609,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (isDirect) {
             std::string tok;
             { std::lock_guard lock(mutex); tok = directCfg.token; }
-            auto sc = res.headers.find("Set-Cookie");
-            bool bootstrapped = (sc != res.headers.end() && sc->second.find("Max-Age=0") == std::string::npos);
-            allowInline = bootstrapped || isDirectCookieValid(r, tok);
+            allowInline = res.headers.contains("Set-Cookie") || isDirectCookieValid(r, tok);
         }
         if (allowInline && r.method == "GET") {
             std::string html = readSmallFile(fs::join(web, L"index.html"));

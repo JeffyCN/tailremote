@@ -1,7 +1,7 @@
-#include "HttpClient.h"
 #include "SmallContainers.h"
 #include "Tailnet.h"
 #include <windows.h>
+#include <winhttp.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -11,40 +11,51 @@
 #include <thread>
 namespace tv {
 namespace {
-const tv::http::Session& sharedSession() {
-    static const tv::http::Session session(true, 1500, 1500, 2000, 2000);
+struct Internet { HINTERNET value; ~Internet(){if(value) WinHttpCloseHandle(value);} };
+HINTERNET sharedSession() {
+    static HINTERNET session = [] {
+        HINTERNET h = WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+        if (h) WinHttpSetTimeouts(h, 1500, 1500, 2000, 2000);
+        return h;
+    }();
     return session;
 }
 bool validDns(const std::string& dns) {
     return !dns.empty() &&
            dns.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == std::string::npos;
 }
-JsonDoc requestOnConnection(const tv::http::Connection& connect, const std::wstring& host, const wchar_t* path, bool post) {
-    auto origin = L"Origin: https://" + host + L":7443\r\n";
-    tv::http::RequestOptions opts;
-    opts.method = post ? L"POST" : L"GET";
-    opts.path = path;
-    opts.headers = post ? origin.c_str() : nullptr;
-    opts.secure = true;
-    opts.maxBytes = 32768;
-    auto resp = connect.send(opts);
-    if (!resp.transportOk || resp.truncated || resp.status != 200) return {};
-    return JsonDoc::parse(resp.body);
+JsonDoc requestOnConnection(HINTERNET connect, const std::wstring& host, const wchar_t* path, bool post) {
+    Internet query{WinHttpOpenRequest(connect, post ? L"POST" : L"GET", path, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)};
+    if (!query.value) return {};
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+    WinHttpSetOption(query.value, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+    auto origin = L"Origin: https://" + host + L":7443";
+    if (!WinHttpSendRequest(query.value, post ? origin.c_str() : nullptr, post ? DWORD(-1) : 0, nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(query.value, nullptr)) return {};
+    DWORD status = 0, length = sizeof(status);
+    if (!WinHttpQueryHeaders(query.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &length, nullptr) || status != 200) return {};
+    std::string body;
+    char buffer[2048]; DWORD n;
+    while (WinHttpReadData(query.value, buffer, sizeof(buffer), &n) && n) {
+        body.append(buffer, n);
+        if (body.size() > 32768) return {};
+    }
+    return JsonDoc::parse(body);
 }
 JsonDoc request(const std::string& dns, const wchar_t* path, bool post) {
     if (!validDns(dns)) return {};
-    const auto& session = sharedSession();
+    HINTERNET session = sharedSession();
     if (!session) return {};
     std::wstring name(dns.begin(), dns.end());
-    auto connect = session.connect(name.c_str(), 7443);
-    if (!connect) return {};
-    return requestOnConnection(connect, name, path, post);
+    Internet connect{WinHttpConnect(session, name.c_str(), 7443, 0)};
+    if (!connect.value) return {};
+    return requestOnConnection(connect.value, name, path, post);
 }
 bool isDesktopOs(const std::string& os) {
     std::string low;
     low.reserve(os.size());
     for (unsigned char c : os) low.push_back(static_cast<char>(std::tolower(c)));
-    return low == "macos" || low == "windows" || low == "linux";
+    return low == "macos" || low == "windows";
 }
 void sortPeersByName(std::vector<TailnetPeer>& list) {
     auto lessIgnoreCase = [](const std::string& a, const std::string& b) {
@@ -70,20 +81,20 @@ std::vector<TailnetPeer> availableDesktops(
     std::vector<TailnetPeer> desktopPeers;
     desktopPeers.reserve(peers.size());
     for (const auto& p : peers) {
-        if (p.online && isDesktopOs(p.os) && validDns(p.dns)) {
+        if (isDesktopOs(p.os) && validDns(p.dns)) {
             desktopPeers.push_back(p);
         }
     }
 
     const bool streaming = static_cast<bool>(onPartial);
     auto probePeer = [streaming](const TailnetPeer& peer) -> std::optional<TailnetPeer> {
-        const auto& session = sharedSession();
+        HINTERNET session = sharedSession();
         if (!session) return std::nullopt;
         std::wstring name(peer.dns.begin(), peer.dns.end());
-        auto connect = session.connect(name.c_str(), 7443);
-        if (!connect) return std::nullopt;
+        Internet connect{WinHttpConnect(session, name.c_str(), 7443, 0)};
+        if (!connect.value) return std::nullopt;
         const auto started = std::chrono::steady_clock::now();
-        auto response = requestOnConnection(connect, name, L"/api/device", false);
+        auto response = requestOnConnection(connect.value, name, L"/api/device", false);
         if (response.isObject() && response.root().str("service") == "tailremote") {
             double elapsedMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - started).count();
@@ -91,7 +102,7 @@ std::vector<TailnetPeer> availableDesktops(
             // On background refreshes, take a warm 1-RTT sample if the first probe paid cold TCP + TLS cost.
             if (elapsedMs > 100.0 && !streaming) {
                 const auto warmStarted = std::chrono::steady_clock::now();
-                auto warm = requestOnConnection(connect, name, L"/api/device", false);
+                auto warm = requestOnConnection(connect.value, name, L"/api/device", false);
                 if (warm.isObject() && warm.root().str("service") == "tailremote") {
                     elapsedMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - warmStarted).count();
@@ -203,15 +214,8 @@ std::vector<TailnetPeer> availableDesktops(
             offline.dns = c.dns;
             offline.url = c.dns.empty() ? std::string() : ("https://" + c.dns + ":7443");
             offline.deviceType = c.deviceType.empty() ? "laptop" : c.deviceType;
-            offline.online = false;
             offline.available = false;
             offline.lan = c.lan;
-            for (const auto& p : peers) {
-                if ((!c.id.empty() && p.id == c.id) || (!c.dns.empty() && p.dns == c.dns)) {
-                    offline.lastSeen = p.lastSeen;
-                    break;
-                }
-            }
             found.push_back(std::move(offline));
         }
     }

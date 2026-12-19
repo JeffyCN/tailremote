@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 340" width="900" height="340" role="img" aria-label="TailRemote: under-0.5 MB native macOS, Windows, and Omarchy (Arch Linux) remote desktop host streaming via P2P WebRTC to any browser">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 340" width="900" height="340" role="img" aria-label="TailRemote: under-0.5 MB native macOS and Windows remote desktop host streaming via P2P WebRTC to any browser">
   <title>TailRemote Overview</title>
-  <desc>Under-0.5 MB native macOS, Windows, and Omarchy (Arch Linux) remote desktop host streaming hardware HEVC up to 120fps via peer-to-peer WebRTC to any browser over Tailscale or LAN.</desc>
+  <desc>Under-0.5 MB native macOS and Windows remote desktop host streaming hardware HEVC up to 120fps via peer-to-peer WebRTC to any browser over Tailscale or LAN.</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -151,10 +151,16 @@
       <circle cx="160.5" cy="17" r="2.0" fill="#22c55e" opacity="0.72"/>
       <text x="166" y="20" class="sans" font-size="8.4" font-weight="500" fill="#a1a1aa">LAN / VPN</text>
 
-      <!-- Status pill (right-aligned to card edge x=305) -->
-      <rect x="259" y="8.5" width="46" height="17" rx="8.5" fill="#22c55e" fill-opacity="0.14"/>
-      <circle cx="268.5" cy="17" r="2.2" fill="#22c55e" class="pulse"/>
-      <text x="274.5" y="20" class="sans" font-size="8.3" font-weight="600" fill="#86efac">Ready</text>
+      <!-- Status pill + Globe language button (right-aligned to card edge x=305) -->
+      <rect x="239" y="8.5" width="46" height="17" rx="8.5" fill="#22c55e" fill-opacity="0.14"/>
+      <circle cx="248.5" cy="17" r="2.2" fill="#22c55e" class="pulse"/>
+      <text x="254.5" y="20" class="sans" font-size="8.3" font-weight="600" fill="#86efac">Ready</text>
+      <g transform="translate(299,17)" fill="none" stroke="#9ca3af" stroke-width="0.95" opacity="0.85">
+        <circle cx="0" cy="0" r="5.2"/>
+        <ellipse cx="0" cy="0" rx="2.3" ry="5.2"/>
+        <line x1="-4.9" y1="-1.7" x2="4.9" y2="-1.7"/>
+        <line x1="-4.9" y1="1.7" x2="4.9" y2="1.7"/>
+      </g>
 
       <!-- Share This Mac -->
       <text x="15" y="45" class="sans" font-size="8.6" font-weight="600" fill="#a1a1aa">Share This Mac</text>
@@ -276,7 +282,7 @@
 
     <rect x="367" y="150" width="120" height="40" rx="12" fill="#141822" stroke="#60a5fa" stroke-opacity="0.38"/>
     <text x="427" y="167" text-anchor="middle" class="sans" font-size="10.5" font-weight="650" fill="#e4e4e7">P2P WebRTC UDP</text>
-    <text x="427" y="181" text-anchor="middle" class="mono" font-size="8.8" fill="#60a5fa">HEVC 120fps · 0.5 MB</text>
+    <text x="427" y="181" text-anchor="middle" class="mono" font-size="8.8" fill="#60a5fa">HEVC 120fps · 0.4 MB</text>
 
     <text x="427" y="208" text-anchor="middle" class="sans" font-size="9" fill="#71717a">Zero Relay · Any Browser</text>
   </g>

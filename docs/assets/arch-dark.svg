@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 228" width="900" height="228" role="img" aria-label="TailRemote Zero-Relay P2P Architecture (Dark)">
   <title>TailRemote Zero-Relay P2P Architecture</title>
-  <desc>Diagram showing any browser connecting directly to a macOS, Windows, or Omarchy TailRemote host via WebRTC DTLS/SRTP over Tailscale WireGuard or LAN with no cloud relay server.</desc>
+  <desc>Diagram showing any browser connecting directly to a macOS or Windows TailRemote host via WebRTC DTLS/SRTP over Tailscale WireGuard or LAN with no cloud relay server.</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Inter, sans-serif; }
@@ -45,7 +45,7 @@
     <use href="#icC" fill="#f4f8ff"/>
   </svg>
   <text x="78" y="56" class="sans" font-size="15" font-weight="650" fill="#f4f4f5">TailRemote Host</text>
-  <text x="78" y="74" class="sans" font-size="11.5" font-weight="500" fill="#86efac">macOS · Windows · Omarchy</text>
+  <text x="78" y="74" class="sans" font-size="12" font-weight="500" fill="#86efac">macOS &amp; Windows</text>
 
   <rect x="36" y="96" width="208" height="38" rx="8" fill="#ffffff" fill-opacity="0.06"/>
   <text x="140" y="119.5" text-anchor="middle" class="sans" font-size="12.5" font-weight="500" fill="#e4e4e7">HW HEVC · H.264</text>
@@ -57,8 +57,7 @@
   <text x="450" y="42" text-anchor="middle" class="sans" font-size="13.5" font-weight="650" fill="#93c5fd">Private WireGuard · Zero Relay</text>
 
   <!-- Path 1: HTTPS Signaling & Web UI -->
-  <line x1="304" y1="86" x2="268" y2="86" stroke="url(#httpsLine)" stroke-width="2" class="flow-fwd"/>
-  <line x1="596" y1="86" x2="632" y2="86" stroke="url(#httpsLine)" stroke-width="2" class="flow-fwd"/>
+  <line x1="268" y1="86" x2="632" y2="86" stroke="url(#httpsLine)" stroke-width="2" class="flow-fwd"/>
   <polygon points="631,81.5 639,86 631,90.5" fill="#818cf8"/>
   <polygon points="269,81.5 261,86 269,90.5" fill="#60a5fa"/>
   <rect x="304" y="60" width="292" height="52" rx="10" fill="#161b29" stroke="#818cf8" stroke-opacity="0.4"/>
@@ -66,8 +65,7 @@
   <text x="450" y="100" text-anchor="middle" class="mono" font-size="11.5" fill="#a5b4fc">:7443 · SDP</text>
 
   <!-- Path 2: Direct P2P WebRTC UDP -->
-  <line x1="304" y1="158" x2="268" y2="158" stroke="url(#udpLine)" stroke-width="2.4" class="flow-bi"/>
-  <line x1="596" y1="158" x2="632" y2="158" stroke="url(#udpLine)" stroke-width="2.4" class="flow-bi"/>
+  <line x1="268" y1="158" x2="632" y2="158" stroke="url(#udpLine)" stroke-width="2.4" class="flow-bi"/>
   <polygon points="631,153.5 639,158 631,162.5" fill="#3b82f6"/>
   <polygon points="269,153.5 261,158 269,162.5" fill="#22c55e"/>
   <rect x="304" y="130" width="292" height="56" rx="10" fill="#131c2b" stroke="#38bdf8" stroke-opacity="0.5"/>

@@ -1,4 +1,4 @@
-prefix=/tmp/opencode/tailremote-linux-A/tailrtc/.deps/mbedtls-min
+prefix=/usr/local/tailremote/tailrtc/.deps/mbedtls-min
 includedir=${prefix}/include
 libdir=${prefix}/lib
 

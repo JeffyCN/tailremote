@@ -1,7 +1,7 @@
 #pragma once
 #include "Model.h"
 #include "I18n.h"
-#include "updater/Updater.h"
+#include "Updater.h"
 #include "VirtualDisplay.h"
 #include <windowsx.h>
 #include <commctrl.h>
@@ -48,7 +48,7 @@ constexpr wchar_t vddClass[] = L"TailRemote.VddDialog";
 constexpr UINT fetched = WM_APP + 1, discovered = WM_APP + 2, serviceDone = WM_APP + 3, directDone = WM_APP + 4,
                updateChecked = WM_APP + 5, updateStageMsg = WM_APP + 6, updateApplied = WM_APP + 7,
                directToggleStepDone = WM_APP + 8, vddStageMsg = WM_APP + 9, vddInstallDone = WM_APP + 10,
-               triggerManualUpdateCheck = WM_APP + 20,
+               vddActionDone = WM_APP + 11, triggerManualUpdateCheck = WM_APP + 20,
                triggerSilentUpdateCheck = WM_APP + 21, uiaActivateMsg = WM_APP + 22,
                wakeDone = WM_APP + 23;
 
@@ -57,6 +57,7 @@ enum ID {
     Copy = 11,
     Login = 13,
     RemoteUnlock = 15,
+    LangMenu = 17,
     TabTailscale = 20,
     TabDirect = 21,
     DirToggle = 22,
@@ -120,7 +121,7 @@ struct DialogState {
 
     std::optional<tv::updater::UpdateInfo> activeUpdateInfo;
     std::string activeUpdateCurrentVer;
-    bool updateCheckBusy = false, updateApplyBusy = false, updatePromptOpen = false;
+    bool updateCheckBusy = false, updateApplyBusy = false;
     float updateSpinAngle = 0.0f;
 
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
@@ -139,8 +140,7 @@ extern ShareTab shareTab;
 std::wstring T(tv::i18n::Key k);
 std::wstring getText(HWND h);
 void refresh();
-void render(bool forceLayout = false);
-void resetRenderCache();
+void syncDirectControls();
 void sendDirectAction(std::string payload);
 LRESULT CALLBACK hoverProc(HWND w, UINT msg, WPARAM a, LPARAM b, UINT_PTR, DWORD_PTR);
 
@@ -167,6 +167,7 @@ void drawLinkIcon(float cx, float cy, COLORREF color);
 void drawCheckIcon(float cx, float cy, COLORREF color);
 void drawArrowUpRight(float cx, float cy, COLORREF color);
 void drawCheckbox(float x, float y, float size, bool checked, bool hot, bool enabled);
+void drawGlobeIcon(float cx, float cy, float rad, COLORREF color);
 void drawRotateIcon(float cx, float cy, COLORREF color);
 void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF arrowColor);
 void drawUpdateProgressRing(float cx, float cy, float r, bool determinate, float progress, float spinDeg,
@@ -191,8 +192,8 @@ void openPortPopover();
 void applyPortFromPopover();
 LRESULT CALLBACK vddProc(HWND w, UINT msg, WPARAM a, LPARAM b);
 void openVddDialog();
+void triggerVirtualDisplayAction();
 void startUpdateCheck(bool manual);
-void promptAvailableUpdate();
 void startUpdateInstall();
 
 } // namespace panel_ui

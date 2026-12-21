@@ -48,7 +48,7 @@ This fork extends upstream **TailRemote v2.3.1** (`AGPL-3.0`) for private overla
 
 - **Zero-Token EasyTier HTTPS Gateway & Multi-Host Portal (`deploy/proxy/easytier_gateway.py`)**: Pure-Python TLS reverse proxy and host-discovery portal with strict CIDR allowlisting, automatic `tr_direct` cookie injection for official Windows/Linux hosts, Keep-Alive/Gzip asset acceleration, and LAN clipboard helper injection.
 - **Multiplexed SFTP File Hub (`/files`, `deploy/proxy/files_ui.html`)**: Browser-based cross-host file manager backed by SSH `ControlMaster` SFTP with batch operations, inline preview, cross-host copy, and OS/SSH anti-lockout path protection.
-- **Experimental Linux X11/Xvfb Native Host (`linux/`)**: Headless C11 `trlinux` host built on `tailrtc` with `--bind` and `--allow-cidr` network isolation, plus hardened `systemd` and Windows Firewall deployment scripts under [`deploy/`](deploy/).
+- **Experimental Linux X11/Xvfb Native Host (`linux/`)**: Headless C11 `trlinux` host built on `tailrtc` with `--bind` and `--allow-cidr` network isolation, optional window-following capture with shadow/corner exclusion, on-demand idle hibernation and XDamage-gated encoding, plus hardened `systemd` and Windows Firewall deployment scripts under [`deploy/`](deploy/).
 
 ## Quick Start
 

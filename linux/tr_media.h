@@ -52,6 +52,22 @@ typedef struct {
 
 typedef void (*tr_media_frame_cb)(void *user, const tr_media_frame *frame);
 typedef void (*tr_media_log_cb)(void *user, const char *msg);
+/* Optional raw BGRA hook fired on the capture thread after each successful
+ * grab (mainly for diagnostics/tests; the host does not set it). */
+typedef void (*tr_media_raw_frame_cb)(void *user, const uint8_t *bgra, int w, int h);
+
+/* Capture mode descriptor (window-following capture).
+ *  - mode 0: legacy full-desktop capture from (0,0), size cap_w x cap_h.
+ *  - mode 1: capture region == target window content bounds (root coords),
+ *    followed every frame (move/resize), inset by _GTK_FRAME_EXTENTS so the
+ *    app-drawn CSD shadow margins and rounded-corner notches are excluded. */
+typedef struct {
+    int mode;             /* 0 = desktop, 1 = window */
+    char target[128];     /* active selector string ("" in desktop mode) */
+    int x, y, w, h;       /* current capture rect, root coordinates */
+    int target_available; /* 1 = desktop or mapped window rect valid, 0 = unmapped */
+    int probe_rc;         /* 0 = ok/fresh, -2 = paused geometry probe timed out */
+} tr_media_capture_info;
 
 typedef struct {
     const char *display_name; /* e.g. ":99", NULL => $DISPLAY */
@@ -60,9 +76,22 @@ typedef struct {
     int fps;     /* target fps, default 30 */
     int bitrate_kbps; /* initial bitrate, default 2000 */
     int keyint_sec;   /* max IDR interval seconds, default 2 */
+    /* Window capture selector: NULL/"" = full desktop (legacy behavior).
+     * "active"    : follow the EWMH active window (_NET_ACTIVE_WINDOW);
+     * "0x1a2"/"418" : capture that fixed X window id;
+     * "title:SUB" : first mapped window whose WM_NAME contains SUB. */
+    const char *capture_window;
     tr_media_frame_cb on_frame;
+    tr_media_raw_frame_cb on_raw_frame;
     tr_media_log_cb on_log;
     void *user;
+    /* Idle CPU & dirty-gating controls (0 = legacy behavior for existing tests): */
+    int start_paused;           /* 1 = initialize active=0 in tr_media_create */
+    int skip_clean_frames;      /* 1 = capture/encode only on XDamage/geom/keyframe/keepalive */
+    int idle_keepalive_ms;      /* when skip_clean_frames=1: 0 => 1000ms (1fps), <0 => strict 0fps */
+    int enc_threads;            /* x264 i_threads: 0 => default 2 (clamped 1..4) */
+    int disable_cursor_overlay; /* 1 = skip XFixes cursor overlay on captured frames */
+    int track_cursor_moves;     /* 1 = wake static capture on external XQueryPointer motion */
 } tr_media_config;
 
 tr_media *tr_media_create(const tr_media_config *cfg);
@@ -70,14 +99,41 @@ int tr_media_start(tr_media *m); /* 0 ok */
 void tr_media_stop(tr_media *m);
 void tr_media_destroy(tr_media *m);
 
+/* Viewer session demand gating & state introspection (thread-safe). */
+void tr_media_set_active(tr_media *m, int active); /* 1 = wake & force IDR, 0 = hibernate */
+int  tr_media_is_active(tr_media *m);              /* returns 0 or 1 */
+int  tr_media_has_damage(tr_media *m);             /* 1 if XDamage extension is active */
+
 /* Contract stubs: mirror tailrtc_config_t callbacks. Thread-safe. */
-void tr_media_request_keyframe(tr_media *m); /* forces next frame IDR */
+void tr_media_request_keyframe(tr_media *m); /* forces next frame IDR & wakes static poll */
 void tr_media_set_target_bitrate(tr_media *m, uint32_t bitrate_bps);
+
+/* Window capture mode (thread-safe, applies on the next captured frame).
+ * selector: NULL/"" = full desktop (legacy); "active" | "0x<id>"/"<dec>"
+ * | "title:SUB" = capture target window content bounds (see tr_media_config).
+ * Returns 0 on accepted selector, -1 on malformed selector. */
+int tr_media_set_capture_window(tr_media *m, const char *selector);
+
+/* Current capture rect in root coordinates (thread-safe). In desktop mode
+ * this is (0,0,cap_w,cap_h); in window mode the target window content
+ * bounds. Returns 0 and fills outputs, -1 when unavailable. */
+int tr_media_get_capture_bounds(tr_media *m, int *x, int *y, int *w, int *h);
+
+/* Mode descriptor for status endpoints: mode, selector string, rect, target_available.
+ * Returns 0 on success, -1 on bad args, -2 if paused geometry probe timed out. */
+int tr_media_get_capture_info(tr_media *m, tr_media_capture_info *info);
+int tr_media_probe_capture_info(tr_media *m, tr_media_capture_info *info, int timeout_ms);
 
 /* Stats / introspection */
 int tr_media_get_geometry(tr_media *m, int *w, int *h, int *dpi);
 uint64_t tr_media_frames_captured(tr_media *m);
 uint64_t tr_media_frames_encoded(tr_media *m);
+
+/* Stride-aware BGRA -> I420 converter exposed for deterministic bit-exact tests. */
+void tr_media_bgra_to_i420_strided(const uint8_t *bgra, int w, int h, int bgra_stride,
+                                   uint8_t *y, int y_stride,
+                                   uint8_t *u, int u_stride,
+                                   uint8_t *v, int v_stride);
 
 /* --- Input injection --- */
 

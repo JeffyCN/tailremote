@@ -31,14 +31,69 @@
 #define TR_HOST_VERSION "0.2.0-linux-merged"
 #endif
 
-typedef struct {
+typedef struct app_s app_t;
+
+/* Per-generation heap-allocated, atomic-refcounted callback context (F-01 / F-14).
+ * Never reused across generations; freed only after tailrtc_destroy + grace period
+ * and refcnt == 0. */
+typedef struct rtc_cb_ctx_s {
+    app_t *app;
+    uint64_t gen;
+    int refcnt;
+    uint64_t retired_ms;
+    struct rtc_cb_ctx_s *next;
+} rtc_cb_ctx_t;
+
+/* Two-stage retire queue node so tailrtc_destroy never runs inside app->mu,
+ * inside app->rtc_mu, or on the single-threaded HTTP handler (F-06 / F-19). */
+typedef struct rtc_retire_item_s {
+    tailrtc_t *rtc;
+    rtc_cb_ctx_t *ctx;
+    uint64_t retired_ms;
+    struct rtc_retire_item_s *next;
+} rtc_retire_item_t;
+
+struct app_s {
     volatile int running;
-    volatile uint64_t frames_in;
-    volatile uint64_t bytes_in;
+    uint64_t frames_in;
+    uint64_t bytes_in;
+
+    /* Global lock order (strict DAG, Sec 3.1):
+     *   app->mu -> { app->rtc_mu | app->retire_mu | app->input_mu | tr_media APIs }
+     *   Never call tailrtc_destroy while holding app->mu or app->rtc_mu. */
     pthread_mutex_t mu;
     pthread_mutex_t rtc_mu;
+    pthread_mutex_t retire_mu;
+    pthread_mutex_t input_mu;
 
     tailrtc_t *rtc;
+    rtc_cb_ctx_t *rtc_ctx;
+    uint64_t rtc_gen; /* generation of installed app->rtc (protected by rtc_mu, F-23) */
+
+    rtc_retire_item_t *retire_head;
+    rtc_retire_item_t *retire_tail;
+    rtc_cb_ctx_t *retired_ctx_head;
+    size_t retired_ctx_count;
+
+    /* Atomic session generation & callback event mailboxes (F-02 / F-07 / F-18) */
+    uint64_t active_rtc_gen;
+    uint64_t connected_gen;
+    uint64_t pending_connect_gen;
+    uint64_t pending_disc_gen;
+    uint64_t pending_teardown_gen;
+    uint64_t sent_video_gen;
+    uint64_t pending_idr_gen;
+    uint64_t next_idr_retry_ms;
+    int idr_retry_step;
+    int media_active_flag;
+    uint64_t last_rtc_ok_ms;
+
+    uint64_t offer_ms;
+    uint64_t disconnected_since_ms;
+    uint64_t renegotiate_until_ms;
+    uint64_t connect_timeout_ms;
+    uint64_t disc_timeout_ms;
+
     tr_media *media;
     tr_input *input;
     tr_httpd *httpd;
@@ -71,7 +126,7 @@ typedef struct {
     uint8_t pps[128];
     size_t pps_len;
 
-    /* audio (optional; started only when negotiated) */
+    /* audio (optional; started only when negotiated, protected by app->mu) */
     tr_audio *audio;
     int audio_started;
     char audio_error[256];
@@ -80,20 +135,35 @@ typedef struct {
     volatile uint64_t clip_last_seen_ver;   /* version known seen (POST/clear) - do not push */
     volatile uint64_t clip_last_pushed_ver; /* version last pushed to a viewer */
     volatile int clip_monitor_inited;
-} app_t;
+};
 
 static app_t g_app;
 
 static int g_width;
 static int g_height;
+/* Window capture selector ("", "active", "0x<id>", "title:SUB"); CLI
+ * --capture-window wins over display.json, HTTP updates persist. */
+static char g_capture_window[128];
 static int settings_valid(int w, int h);
 static int settings_save(int w, int h);
+static int settings_save_capture(const char *selector);
 static void *restart_soon(void *arg);
 
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static uint64_t env_timeout_ms(const char *name, uint64_t def_ms, uint64_t min_ms, uint64_t max_ms) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return def_ms;
+    char *ep = NULL;
+    unsigned long long parsed = strtoull(v, &ep, 10);
+    if (!ep || *ep != '\0' || parsed == 0) return def_ms;
+    if (parsed < min_ms) return min_ms;
+    if (parsed > max_ms) return max_ms;
+    return (uint64_t)parsed;
 }
 
 static void app_log(const char *fmt, ...) {
@@ -326,25 +396,186 @@ static void session_stop(pid_t pid) {
     waitpid(pid, NULL, WNOHANG);
 }
 
-/* ---------- tailrtc callbacks ---------- */
+/* ---------- refcounted tailrtc callback contexts & retire queue ---------- */
 
-static void on_connected(void *ud) { (void)ud; app_log("tailrtc: connected"); }
+static void rtc_cb_leave(rtc_cb_ctx_t *ctx) {
+    if (!ctx) return;
+    if (__atomic_sub_fetch(&ctx->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(ctx);
+    }
+}
+
+static app_t *rtc_cb_enter(void *ud, uint64_t *out_gen) {
+    rtc_cb_ctx_t *ctx = (rtc_cb_ctx_t *)ud;
+    if (!ctx) return NULL;
+    int old_rc = __atomic_load_n(&ctx->refcnt, __ATOMIC_ACQUIRE);
+    while (old_rc > 0) {
+        if (__atomic_compare_exchange_n(&ctx->refcnt, &old_rc, old_rc + 1,
+                                        1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+    if (old_rc <= 0) return NULL;
+    app_t *app = __atomic_load_n(&ctx->app, __ATOMIC_ACQUIRE);
+    uint64_t gen = __atomic_load_n(&ctx->gen, __ATOMIC_ACQUIRE);
+    if (!app || gen != __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE)) {
+        rtc_cb_leave(ctx);
+        return NULL;
+    }
+    if (out_gen) *out_gen = gen;
+    return app;
+}
+
+static void enqueue_rtc_retire(app_t *app, tailrtc_t *old_rtc, rtc_cb_ctx_t *old_ctx) {
+    if (!app || (!old_rtc && !old_ctx)) return;
+    rtc_retire_item_t *it = (rtc_retire_item_t *)calloc(1, sizeof(*it));
+    if (!it) {
+        /* OOM fallback: leak-safe ctx release after synchronous destroy if outside lock */
+        if (old_ctx) rtc_cb_leave(old_ctx);
+        return;
+    }
+    it->rtc = old_rtc;
+    it->ctx = old_ctx;
+    it->retired_ms = now_ms();
+    it->next = NULL;
+    pthread_mutex_lock(&app->retire_mu);
+    if (app->retire_tail) app->retire_tail->next = it;
+    else app->retire_head = it;
+    app->retire_tail = it;
+    pthread_mutex_unlock(&app->retire_mu);
+}
+
+/* Drain retired tailrtc_t handles on the main-loop thread strictly OUTSIDE
+ * app->mu and app->rtc_mu (F-06), then age out retired callback contexts (F-14). */
+static void drain_rtc_retire_queue(app_t *app, int force_all) {
+    if (!app) return;
+    rtc_retire_item_t *items = NULL;
+    pthread_mutex_lock(&app->retire_mu);
+    items = app->retire_head;
+    app->retire_head = NULL;
+    app->retire_tail = NULL;
+    pthread_mutex_unlock(&app->retire_mu);
+
+    while (items) {
+        rtc_retire_item_t *it = items;
+        items = it->next;
+        if (it->rtc) {
+            tailrtc_destroy(it->rtc);
+            it->rtc = NULL;
+        }
+        if (it->ctx) {
+            if (force_all) {
+                rtc_cb_leave(it->ctx);
+            } else {
+                it->ctx->retired_ms = now_ms();
+                pthread_mutex_lock(&app->retire_mu);
+                it->ctx->next = app->retired_ctx_head;
+                app->retired_ctx_head = it->ctx;
+                app->retired_ctx_count++;
+                pthread_mutex_unlock(&app->retire_mu);
+            }
+        }
+        free(it);
+    }
+
+    uint64_t now = now_ms();
+    rtc_cb_ctx_t *to_release = NULL;
+    pthread_mutex_lock(&app->retire_mu);
+    rtc_cb_ctx_t **pp = &app->retired_ctx_head;
+    size_t idx = 0;
+    while (*pp) {
+        rtc_cb_ctx_t *cur = *pp;
+        int expired = force_all || (now >= cur->retired_ms && (now - cur->retired_ms) >= 60000ull) || (idx >= 128u);
+        if (expired) {
+            *pp = cur->next;
+            cur->next = to_release;
+            to_release = cur;
+            if (app->retired_ctx_count > 0) app->retired_ctx_count--;
+        } else {
+            pp = &cur->next;
+            idx++;
+        }
+    }
+    pthread_mutex_unlock(&app->retire_mu);
+
+    while (to_release) {
+        rtc_cb_ctx_t *c = to_release;
+        to_release = c->next;
+        c->next = NULL;
+        rtc_cb_leave(c);
+    }
+}
+
+/* Thread-safe tailrtc stats snapshot under app->rtc_mu (F-03). */
+static int snapshot_rtc_stats(app_t *app, tailrtc_stats_t *out_st) {
+    if (out_st) memset(out_st, 0, sizeof(*out_st));
+    if (!app) return 0;
+    int has_rtc = 0;
+    pthread_mutex_lock(&app->rtc_mu);
+    if (app->rtc) {
+        if (out_st) tailrtc_get_stats(app->rtc, out_st);
+        has_rtc = 1;
+    }
+    pthread_mutex_unlock(&app->rtc_mu);
+    return has_rtc;
+}
+
+/* ---------- tailrtc callbacks (F-01 / F-07: all 6 use rtc_cb_ctx_t + gen events) ---------- */
+
+static void on_connected(void *ud) {
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    uint64_t now = now_ms();
+    __atomic_store_n(&app->connected_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&app->pending_connect_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&app->last_rtc_ok_ms, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&app->pending_idr_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&app->idr_retry_step, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&app->next_idr_retry_ms, now + 50ull, __ATOMIC_RELEASE);
+    app_log("tailrtc: connected (gen=%llu)", (unsigned long long)gen);
+    if (app->media) {
+        tr_media_request_keyframe(app->media);
+    }
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
+}
+
 static void on_disconnected(void *ud) {
-    app_t *app = (app_t *)ud;
-    app_log("tailrtc: disconnected");
-    /* T4: a modifier must not survive the session it belonged to. */
-    if (app && app->x11) x11_text_release_all_modifiers(app->x11);
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    /* F-07: publish generation-stamped disconnect event only; never directly
+     * hibernate global media here so a preempted old callback cannot kill a new session. */
+    app_log("tailrtc: disconnected (gen=%llu)", (unsigned long long)gen);
+    __atomic_store_n(&app->pending_disc_gen, gen, __ATOMIC_RELEASE);
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
+
 static void on_request_keyframe(void *ud) {
-    app_t *app = (app_t *)ud;
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
     if (app->media) tr_media_request_keyframe(app->media);
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
+
 static void on_target_bitrate(void *ud, uint32_t bps) {
-    app_t *app = (app_t *)ud;
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
     if (app->media) tr_media_set_target_bitrate(app->media, bps);
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
+
 static void on_dc_open(void *ud, const char *label) {
-    (void)ud; app_log("datachannel open: %s", label ? label : "(null)");
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
+    app_log("datachannel open: %s (gen=%llu)", label ? label : "(null)", (unsigned long long)gen);
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
 
 /* Minimal keycode mapping for XTest (from JS code names) */
@@ -381,18 +612,40 @@ static unsigned int keysym_from_code(const char *code) {
     return 0;
 }
 
+/* Viewer pointer coords are fractions of the CAPTURED frame; map them onto
+ * the capture rect in root coordinates (window mode: window content bounds;
+ * desktop mode: (0,0,cap_w,cap_h) = legacy behavior). Output is clamped to
+ * the rect so stray input can never click outside the streamed area. */
+static void input_capture_rect(app_t *app, int *rx, int *ry, int *rw, int *rh) {
+    int x = 0, y = 0, w = 0, h = 0;
+    if (app->media) tr_media_get_capture_bounds(app->media, &x, &y, &w, &h);
+    if (w <= 0 || h <= 0) { w = 1920; h = 1080; }
+    *rx = x; *ry = y; *rw = w; *rh = h;
+}
+
+static double clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+static int clamp_to_rect(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void release_x11_modifiers_safe(app_t *app) {
+    if (!app || !app->x11) return;
+    pthread_mutex_lock(&app->input_mu);
+    x11_text_release_all_modifiers(app->x11);
+    pthread_mutex_unlock(&app->input_mu);
+}
+
 static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
     if (!app->input || len < 2) return;
-    int sw = 1920, sh = 1080, dpi = 96;
-    if (app->media) tr_media_get_geometry(app->media, &sw, &sh, &dpi);
+    int rx = 0, ry = 0, rw = 1920, rh = 1080;
+    input_capture_rect(app, &rx, &ry, &rw, &rh);
+    pthread_mutex_lock(&app->input_mu);
     uint8_t type = data[0];
     switch (type) {
     case 0x01: /* mouse move */
         if (len >= 10) {
             uint16_t nx = (uint16_t)(data[2] | ((uint16_t)data[3] << 8));
             uint16_t ny = (uint16_t)(data[4] | ((uint16_t)data[5] << 8));
-            int x = (int)((nx / 65535.0) * (sw > 0 ? sw - 1 : 0));
-            int y = (int)((ny / 65535.0) * (sh > 0 ? sh - 1 : 0));
+            int x = clamp_to_rect(rx + (int)((nx / 65535.0) * (rw > 0 ? rw - 1 : 0)), rx, rx + rw - 1);
+            int y = clamp_to_rect(ry + (int)((ny / 65535.0) * (rh > 0 ? rh - 1 : 0)), ry, ry + rh - 1);
             tr_input_xtest_mouse_move(app->input, x, y);
         }
         break;
@@ -402,8 +655,8 @@ static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
             uint8_t btn = data[2];
             uint16_t nx = (uint16_t)(data[3] | ((uint16_t)data[4] << 8));
             uint16_t ny = (uint16_t)(data[5] | ((uint16_t)data[6] << 8));
-            int x = (int)((nx / 65535.0) * (sw > 0 ? sw - 1 : 0));
-            int y = (int)((ny / 65535.0) * (sh > 0 ? sh - 1 : 0));
+            int x = clamp_to_rect(rx + (int)((nx / 65535.0) * (rw > 0 ? rw - 1 : 0)), rx, rx + rw - 1);
+            int y = clamp_to_rect(ry + (int)((ny / 65535.0) * (rh > 0 ? rh - 1 : 0)), ry, ry + rh - 1);
             unsigned int xbtn = 1;
             if (btn == 1) xbtn = 2; /* middle */
             else if (btn == 2) xbtn = 3; /* right */
@@ -449,6 +702,7 @@ static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
     default:
         break;
     }
+    pthread_mutex_unlock(&app->input_mu);
 }
 
 /* very small JSON field extractor: finds "key":"value" or "key":number */
@@ -501,30 +755,49 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
     size_t n = len < sizeof(buf)-1 ? len : sizeof(buf)-1;
     memcpy(buf, msg, n); buf[n] = '\0';
     if (json_get_string(buf, "type", type, sizeof(type)) != 0) return;
-    int sw = 1920, sh = 1080, dpi = 96;
-    if (app->media) tr_media_get_geometry(app->media, &sw, &sh, &dpi);
+    int rx = 0, ry = 0, rw = 1920, rh = 1080;
+    input_capture_rect(app, &rx, &ry, &rw, &rh);
+    pthread_mutex_lock(&app->input_mu);
     if (strcmp(type, "mouse_move") == 0 || strcmp(type, "mousemove") == 0) {
-        double x = json_get_number(buf, "x", 0); double y = json_get_number(buf, "y", 0);
-        tr_input_xtest_mouse_move(app->input, (int)(x * (sw>0?sw-1:0)), (int)(y * (sh>0?sh-1:0)));
+        double x = clamp01(json_get_number(buf, "x", 0));
+        double y = clamp01(json_get_number(buf, "y", 0));
+        int px = clamp_to_rect(rx + (int)(x * (rw - 1)), rx, rx + rw - 1);
+        int py = clamp_to_rect(ry + (int)(y * (rh - 1)), ry, ry + rh - 1);
+        if (app->input) tr_input_xtest_mouse_move(app->input, px, py);
     } else if (strcmp(type, "mouse_down") == 0 || strcmp(type, "mousedown") == 0) {
-        double x = json_get_number(buf, "x", 0); double y = json_get_number(buf, "y", 0);
+        double x = clamp01(json_get_number(buf, "x", 0));
+        double y = clamp01(json_get_number(buf, "y", 0));
         int btn = (int)json_get_number(buf, "button", 0);
         unsigned int xbtn = (btn==2)?3:((btn==1)?2:1);
-        tr_input_xtest_mouse_move(app->input, (int)(x * (sw>0?sw-1:0)), (int)(y * (sh>0?sh-1:0)));
-        tr_input_xtest_mouse_button(app->input, xbtn, 1);
+        int px = clamp_to_rect(rx + (int)(x * (rw - 1)), rx, rx + rw - 1);
+        int py = clamp_to_rect(ry + (int)(y * (rh - 1)), ry, ry + rh - 1);
+        if (app->input) {
+            tr_input_xtest_mouse_move(app->input, px, py);
+            tr_input_xtest_mouse_button(app->input, xbtn, 1);
+        }
     } else if (strcmp(type, "mouse_up") == 0 || strcmp(type, "mouseup") == 0) {
-        double x = json_get_number(buf, "x", 0); double y = json_get_number(buf, "y", 0);
+        double x = clamp01(json_get_number(buf, "x", 0));
+        double y = clamp01(json_get_number(buf, "y", 0));
         int btn = (int)json_get_number(buf, "button", 0);
         unsigned int xbtn = (btn==2)?3:((btn==1)?2:1);
-        tr_input_xtest_mouse_move(app->input, (int)(x * (sw>0?sw-1:0)), (int)(y * (sh>0?sh-1:0)));
-        tr_input_xtest_mouse_button(app->input, xbtn, 0);
+        int px = clamp_to_rect(rx + (int)(x * (rw - 1)), rx, rx + rw - 1);
+        int py = clamp_to_rect(ry + (int)(y * (rh - 1)), ry, ry + rh - 1);
+        if (app->input) {
+            tr_input_xtest_mouse_move(app->input, px, py);
+            tr_input_xtest_mouse_button(app->input, xbtn, 0);
+        }
     } else if (strcmp(type, "click") == 0) {
-        double x = json_get_number(buf, "x", 0); double y = json_get_number(buf, "y", 0);
+        double x = clamp01(json_get_number(buf, "x", 0));
+        double y = clamp01(json_get_number(buf, "y", 0));
         int btn = (int)json_get_number(buf, "button", 0);
         unsigned int xbtn = (btn==2)?3:((btn==1)?2:1);
-        tr_input_xtest_mouse_move(app->input, (int)(x * (sw>0?sw-1:0)), (int)(y * (sh>0?sh-1:0)));
-        tr_input_xtest_mouse_button(app->input, xbtn, 1);
-        tr_input_xtest_mouse_button(app->input, xbtn, 0);
+        int px = clamp_to_rect(rx + (int)(x * (rw - 1)), rx, rx + rw - 1);
+        int py = clamp_to_rect(ry + (int)(y * (rh - 1)), ry, ry + rh - 1);
+        if (app->input) {
+            tr_input_xtest_mouse_move(app->input, px, py);
+            tr_input_xtest_mouse_button(app->input, xbtn, 1);
+            tr_input_xtest_mouse_button(app->input, xbtn, 0);
+        }
     } else if (strcmp(type, "text") == 0) {
         /* Finished text from viewer IME / soft keyboard -> inject via x11_text.
          * Use tr_clipboard_json_get_string to decode \uXXXX and emoji surrogates. */
@@ -562,26 +835,30 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
             if (ks) tr_input_xtest_key(app->input, ks, 0);
         }
     }
+    pthread_mutex_unlock(&app->input_mu);
 }
 
 static void on_dc_message(void *ud, const uint8_t *data, size_t len) {
-    app_t *app = (app_t *)ud;
-    if (!data || len == 0) return;
-    /* Binary frames start with 0x01..0x06; JSON starts with '{' */
-    if (data[0] >= 0x01 && data[0] <= 0x06) {
-        handle_input_binary(app, data, len);
-        return;
+    /* F-01 BLOCKER fix: extract app_t via refcounted rtc_cb_ctx_t + active generation check */
+    uint64_t gen = 0;
+    app_t *app = rtc_cb_enter(ud, &gen);
+    if (!app) return;
+    if (data && len > 0 && __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE) != gen) {
+        __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
+        if (data[0] >= 0x01 && data[0] <= 0x06) {
+            handle_input_binary(app, data, len);
+        } else if (data[0] == '{') {
+            handle_input_json(app, (const char *)data, len);
+        }
     }
-    if (data[0] == '{') {
-        handle_input_json(app, (const char *)data, len);
-        return;
-    }
-    /* ignore unknown */
+    rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
 
 static void on_media_frame(void *user, const tr_media_frame *f) {
     app_t *app = (app_t *)user;
     if (!app || !f || !f->data || f->len == 0) return;
+    if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return;
+
     tailrtc_video_frame_t vf;
     memset(&vf, 0, sizeof(vf));
     vf.codec = TAILRTC_CODEC_H264;
@@ -594,14 +871,48 @@ static void on_media_frame(void *user, const tr_media_frame *f) {
     vf.sps_len = f->sps_len;
     vf.pps = f->pps;
     vf.pps_len = f->pps_len;
+
     int r = -1;
+    int attempted = 0;
+    uint64_t send_gen = 0;
+
+    /* F-23: verify media_active_flag, active_rtc_gen, and pending_disc_gen INSIDE rtc_mu */
     if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
-        if (app->rtc) r = tailrtc_send_video_frame_ex(app->rtc, &vf);
+        uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+        uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
+        if (app->rtc &&
+            __atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE) &&
+            app->rtc_gen == agen &&
+            dgen != agen) {
+            send_gen = agen;
+            attempted = 1;
+            r = tailrtc_send_video_frame_ex(app->rtc, &vf);
+        }
         pthread_mutex_unlock(&app->rtc_mu);
     }
-    if (r >= 0) {
+
+    if (attempted && r >= 0) {
+        uint64_t now = now_ms();
         __atomic_fetch_add(&app->frames_in, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&app->bytes_in, (uint64_t)f->len, __ATOMIC_RELAXED);
+        __atomic_store_n(&app->last_rtc_ok_ms, now, __ATOMIC_RELEASE);
+        if (f->is_keyframe && __atomic_load_n(&app->connected_gen, __ATOMIC_ACQUIRE) == send_gen) {
+            __atomic_store_n(&app->sent_video_gen, send_gen, __ATOMIC_RELEASE);
+            uint64_t expected_p = send_gen;
+            (void)__atomic_compare_exchange_n(&app->pending_idr_gen, &expected_p, 0,
+                                              0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+    } else if (__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) {
+        /* F-02: if trylock failed or send returned <0 on an IDR (or before first post-connect IDR),
+         * arm 50/100/250ms backoff IDR retry so static desktop never stays black. */
+        uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+        if (agen > 0 && (f->is_keyframe || __atomic_load_n(&app->sent_video_gen, __ATOMIC_ACQUIRE) != agen)) {
+            uint64_t prev_p = __atomic_exchange_n(&app->pending_idr_gen, agen, __ATOMIC_ACQ_REL);
+            if (prev_p != agen) {
+                __atomic_store_n(&app->idr_retry_step, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&app->next_idr_retry_ms, now_ms() + 50ull, __ATOMIC_RELEASE);
+            }
+        }
     }
 }
 
@@ -619,16 +930,30 @@ static void on_audio_packet(void *user, const uint8_t *opus_data, size_t len,
                             uint32_t rtp_ts_48khz) {
     app_t *app = (app_t *)user;
     if (!app || !opus_data || len == 0) return;
+    if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return;
     if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
-        if (app->rtc) (void)tailrtc_send_audio_packet(app->rtc, opus_data, len, rtp_ts_48khz);
+        uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+        uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
+        if (app->rtc && app->rtc_gen == agen && dgen != agen) {
+            if (tailrtc_send_audio_packet(app->rtc, opus_data, len, rtp_ts_48khz) >= 0) {
+                __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
+            }
+        }
         pthread_mutex_unlock(&app->rtc_mu);
     }
 }
 
-static tailrtc_t *create_rtc_instance(app_t *app) {
+static tailrtc_t *create_rtc_instance(app_t *app, uint64_t gen, rtc_cb_ctx_t **out_ctx) {
+    if (out_ctx) *out_ctx = NULL;
+    rtc_cb_ctx_t *ctx = (rtc_cb_ctx_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) return NULL;
+    __atomic_store_n(&ctx->app, app, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->refcnt, 1, __ATOMIC_RELEASE);
+
     tailrtc_config_t rcfg;
     memset(&rcfg, 0, sizeof(rcfg));
-    rcfg.user_data = app;
+    rcfg.user_data = ctx;
     rcfg.on_connected = on_connected;
     rcfg.on_disconnected = on_disconnected;
     rcfg.on_request_keyframe = on_request_keyframe;
@@ -639,11 +964,36 @@ static tailrtc_t *create_rtc_instance(app_t *app) {
     rcfg.min_bitrate_bps = 300000;
     rcfg.tailscale_only = 0;
     tailrtc_t *rtc = tailrtc_create(&rcfg);
-    if (rtc) tailrtc_set_tailscale_only(rtc, 0);
+    if (!rtc) {
+        rtc_cb_leave(ctx);
+        return NULL;
+    }
+    tailrtc_set_tailscale_only(rtc, 0);
+    if (out_ctx) *out_ctx = ctx;
     return rtc;
 }
 
-static void stop_audio(app_t *app) {
+/* Detach old rtc under app->rtc_mu and enqueue it onto retire_mu without calling
+ * tailrtc_destroy inside any lock (F-06). Caller MUST hold app->mu. */
+static void rotate_rtc_instance_locked(app_t *app, uint64_t new_gen) {
+    rtc_cb_ctx_t *fresh_ctx = NULL;
+    tailrtc_t *fresh_rtc = create_rtc_instance(app, new_gen, &fresh_ctx);
+
+    tailrtc_t *old_rtc = NULL;
+    rtc_cb_ctx_t *old_ctx = NULL;
+    pthread_mutex_lock(&app->rtc_mu);
+    old_rtc = app->rtc;
+    old_ctx = app->rtc_ctx;
+    app->rtc = fresh_rtc;
+    app->rtc_ctx = fresh_ctx;
+    app->rtc_gen = fresh_rtc ? new_gen : 0;
+    pthread_mutex_unlock(&app->rtc_mu);
+
+    enqueue_rtc_retire(app, old_rtc, old_ctx);
+}
+
+/* Caller MUST hold app->mu. */
+static void stop_audio_locked(app_t *app) {
     if (!app) return;
     if (app->audio) {
         tr_audio_stop(app->audio);
@@ -653,16 +1003,16 @@ static void stop_audio(app_t *app) {
     app->audio_started = 0;
 }
 
-static void maybe_start_audio(app_t *app) {
-    if (!app || !app->rtc) return;
+/* Caller MUST hold app->mu (F-03: reads rtc stats via snapshot_rtc_stats under rtc_mu). */
+static void maybe_start_audio_locked(app_t *app) {
+    if (!app) return;
     tailrtc_stats_t st;
-    memset(&st, 0, sizeof(st));
-    tailrtc_get_stats(app->rtc, &st);
+    if (!snapshot_rtc_stats(app, &st)) return;
     if (!st.audio_enabled) {
         /* No audio negotiated: do not start. If it was running (renegotiate off), stop. */
         if (app->audio_started) {
             app_log("audio no longer negotiated, stopping capture");
-            stop_audio(app);
+            stop_audio_locked(app);
         }
         return;
     }
@@ -710,33 +1060,55 @@ static void json_escape(const char *in, char *out, size_t cap) {
     out[o] = '\0';
 }
 
-static void build_status_json(app_t *app, char *body_buf, size_t body_buf_cap) {
+/* Format /status JSON under proper locks (F-03 / F-13 / F-15).
+ * Returns required length (excluding NUL), identical to snprintf semantics. */
+static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
     tailrtc_stats_t st;
     memset(&st, 0, sizeof(st));
-    int sessions_count = 0;
-    if (app->rtc) {
-        tailrtc_get_stats(app->rtc, &st);
-        sessions_count = app->have_offer ? 1 : 0;
-    }
+    tr_audio_stats ast;
+    memset(&ast, 0, sizeof(ast));
+    int have_offer_snap = 0;
+    int audio_started_snap = 0;
+    char session_id_snap[64] = {0};
+    char last_err_snap[256] = {0};
+    char audio_err_snap[256] = {0};
+
+    /* Snapshot mutable session/audio/rtc state respecting app->mu -> app->rtc_mu (F-03) */
+    pthread_mutex_lock(&app->mu);
+    int has_rtc = snapshot_rtc_stats(app, &st);
+    have_offer_snap = app->have_offer;
+    audio_started_snap = app->audio_started;
+    snprintf(session_id_snap, sizeof(session_id_snap), "%s", app->session_id);
+    snprintf(last_err_snap, sizeof(last_err_snap), "%s", app->last_error);
+    snprintf(audio_err_snap, sizeof(audio_err_snap), "%s", app->audio_error);
+    if (app->audio) tr_audio_get_stats(app->audio, &ast);
+    pthread_mutex_unlock(&app->mu);
+
+    int sessions_count = (has_rtc && have_offer_snap) ? 1 : 0;
     uint64_t up = (now_ms() - app->start_ms) / 1000;
     uint64_t fin = __atomic_load_n(&app->frames_in, __ATOMIC_RELAXED);
-    /* collect ips for info */
+    uint64_t bin = __atomic_load_n(&app->bytes_in, __ATOMIC_RELAXED);
+
     const char *ips[16]; char ipbuf[16][64];
     size_t nip = collect_host_ips(ips, ipbuf, 16);
     char ipjson[512]; size_t off = 0;
     ipjson[0] = '\0';
     for (size_t i = 0; i < nip && off + 80 < sizeof(ipjson); i++) {
-        off += snprintf(ipjson + off, sizeof(ipjson) - off, "%s\"%s\"", (i?",":""), ips[i]);
+        off += (size_t)snprintf(ipjson + off, sizeof(ipjson) - off, "%s\"%s\"", (i?",":""), ips[i]);
     }
-    char esc_err[300]; json_escape(app->last_error, esc_err, sizeof(esc_err));
-    tr_audio_stats ast; memset(&ast, 0, sizeof(ast));
-    if (app->audio) tr_audio_get_stats(app->audio, &ast);
-    char esc_aerr[300]; json_escape(app->audio_error, esc_aerr, sizeof(esc_aerr));
+    char esc_err[300]; json_escape(last_err_snap, esc_err, sizeof(esc_err));
+    char esc_aerr[300]; json_escape(audio_err_snap, esc_aerr, sizeof(esc_aerr));
 
     int sw = 1920, sh = 1080, dpi = 96;
     if (app->media) tr_media_get_geometry(app->media, &sw, &sh, &dpi);
     if (sw <= 0) sw = 1920;
     if (sh <= 0) sh = 1080;
+
+    /* F-13 / F-15: mandatory media introspection fields; safe when app->media == NULL */
+    int media_active = app->media ? tr_media_is_active(app->media) : 0;
+    int have_damage = app->media ? tr_media_has_damage(app->media) : 0;
+    uint64_t frames_captured = app->media ? tr_media_frames_captured(app->media) : 0;
+    uint64_t frames_encoded = app->media ? tr_media_frames_encoded(app->media) : 0;
 
     char hostname[128];
     hostname[0] = '\0';
@@ -745,38 +1117,29 @@ static void build_status_json(app_t *app, char *body_buf, size_t body_buf_cap) {
     for (char *p = hostname; *p; p++) { if (*p == '"') *p = '_'; }
     char esc_host[160]; json_escape(hostname, esc_host, sizeof(esc_host));
 
-    /* session info */
-    const char *conn_state = st.connected ? "connected" : (app->have_offer ? "connecting" : "disconnected");
-    const char *ice_state = st.ice_connected ? "connected" : (app->have_offer ? "checking" : "new");
-    /* T5: report the real rtc frames_sent (no fallback to frames_encoded). */
-    uint64_t frames_encoded = tr_media_frames_encoded(app->media);
+    const char *conn_state = st.connected ? "connected" : (have_offer_snap ? "connecting" : "disconnected");
+    const char *ice_state = st.ice_connected ? "connected" : (have_offer_snap ? "checking" : "new");
 
     char sessions_json[1024];
-    if (app->have_offer && app->session_id[0]) {
+    if (have_offer_snap && session_id_snap[0]) {
         snprintf(sessions_json, sizeof(sessions_json),
             "[{\"id\":\"%s\",\"direct\":true,\"connectionState\":\"%s\",\"iceState\":\"%s\","
             "\"width\":%d,\"height\":%d,\"fps\":30,\"framesEncoded\":%llu,"
             "\"encoder\":\"x264\",\"capture\":\"xshm\",\"colorConvert\":\"swscale\","
             "\"displayId\":\"DISPLAY1\",\"connected\":%s}]",
-            app->session_id, conn_state, ice_state,
+            session_id_snap, conn_state, ice_state,
             sw, sh, (unsigned long long)frames_encoded,
             st.connected ? "true" : "false");
     } else {
         snprintf(sessions_json, sizeof(sessions_json), "[]");
     }
 
-    /* direct addresses */
-    char addr_json[1024]; size_t aoff = 0; addr_json[0] = '\0';
-    for (size_t i = 0; i < nip && aoff + 120 < sizeof(addr_json); i++) {
-        aoff += snprintf(addr_json + aoff, sizeof(addr_json) - aoff,
-            "%s\"%s:%u\"", (i?",":""), ips[i], (unsigned)app->port);
-    }
     char iplist_json[512]; size_t ioff = 0; iplist_json[0] = '\0';
     for (size_t i = 0; i < nip && ioff + 80 < sizeof(iplist_json); i++) {
-        ioff += snprintf(iplist_json + ioff, sizeof(iplist_json) - ioff, "%s\"%s\"", (i?",":""), ips[i]);
+        ioff += (size_t)snprintf(iplist_json + ioff, sizeof(iplist_json) - ioff, "%s\"%s\"", (i?",":""), ips[i]);
     }
 
-    snprintf(body_buf, body_buf_cap,
+    return snprintf(out_buf, out_cap,
         "{"
         "\"ok\":true,"
         "\"running\":true,"
@@ -840,7 +1203,11 @@ static void build_status_json(app_t *app, char *body_buf, size_t body_buf_cap) {
           "\"negotiated_audio_pt\":%u,"
           "\"audio_packets_sent\":%llu,"
           "\"audio_bytes_sent\":%llu"
-        "}"
+        "},"
+        "\"media_active\":%s,"
+        "\"damage\":%s,"
+        "\"frames_captured\":%llu,"
+        "\"frames_encoded\":%llu"
         "}",
         esc_host,
         sw, sh, sw, sh,
@@ -853,13 +1220,13 @@ static void build_status_json(app_t *app, char *body_buf, size_t body_buf_cap) {
         (unsigned long long)up,
         st.connected, st.ice_connected, st.dtls_connected, st.sctp_connected, st.datachannel_open,
         (unsigned long long)fin,
-        (unsigned long long)__atomic_load_n(&app->bytes_in, __ATOMIC_RELAXED),
+        (unsigned long long)bin,
         (unsigned)app->port,
         app->display_name,
         ipjson,
         esc_err,
         st.audio_enabled ? "true" : "false",
-        app->audio_started ? "true" : "false",
+        audio_started_snap ? "true" : "false",
         esc_aerr,
         (unsigned long long)ast.frames_captured,
         (unsigned long long)ast.frames_encoded,
@@ -879,7 +1246,11 @@ static void build_status_json(app_t *app, char *body_buf, size_t body_buf_cap) {
         (unsigned)st.negotiated_video_pt,
         (unsigned)st.negotiated_audio_pt,
         (unsigned long long)st.audio_packets_sent,
-        (unsigned long long)st.audio_bytes_sent
+        (unsigned long long)st.audio_bytes_sent,
+        media_active ? "true" : "false",
+        have_damage ? "true" : "false",
+        (unsigned long long)frames_captured,
+        (unsigned long long)frames_encoded
     );
 }
 
@@ -893,11 +1264,48 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
     int is_offer = (strcmp(path, "/offer") == 0 || strcmp(path, "/api/offer") == 0);
 
     if (is_status) {
-        build_status_json(app, body_buf, body_buf_cap);
+        int n = format_status_json(app, body_buf, body_buf_cap);
+        if (n < 0) {
+            snprintf(body_buf, body_buf_cap, "{\"ok\":false,\"error\":\"status format failed\"}");
+            resp->status = 500;
+            resp->content_type = "application/json; charset=utf-8";
+            resp->body = body_buf;
+            resp->body_len = strlen(body_buf);
+            return;
+        }
+        if ((size_t)n >= body_buf_cap) {
+            /* F-13: dynamic heap fallback so /status can never return truncated JSON */
+            size_t dyn_cap = (size_t)n + 16u;
+            char *dyn_buf = (char *)malloc(dyn_cap);
+            if (!dyn_buf) {
+                snprintf(body_buf, body_buf_cap, "{\"ok\":false,\"error\":\"oom\"}");
+                resp->status = 500;
+                resp->content_type = "application/json; charset=utf-8";
+                resp->body = body_buf;
+                resp->body_len = strlen(body_buf);
+                return;
+            }
+            int n2 = format_status_json(app, dyn_buf, dyn_cap);
+            if (n2 < 0 || (size_t)n2 >= dyn_cap) {
+                free(dyn_buf);
+                snprintf(body_buf, body_buf_cap, "{\"ok\":false,\"error\":\"status overflow\"}");
+                resp->status = 500;
+                resp->content_type = "application/json; charset=utf-8";
+                resp->body = body_buf;
+                resp->body_len = strlen(body_buf);
+                return;
+            }
+            resp->status = 200;
+            resp->content_type = "application/json; charset=utf-8";
+            resp->body = dyn_buf;
+            resp->body_len = (size_t)n2;
+            resp->body_owned = 1;
+            return;
+        }
         resp->status = 200;
         resp->content_type = "application/json; charset=utf-8";
         resp->body = body_buf;
-        resp->body_len = strlen(body_buf);
+        resp->body_len = (size_t)n;
         return;
     }
 
@@ -911,12 +1319,14 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         const char *action = slash ? (slash + 1) : "";
 
         if (strcmp(action, "stats") == 0 && strcmp(req->method, "GET") == 0) {
-            tailrtc_stats_t st; memset(&st,0,sizeof(st)); if (app->rtc) tailrtc_get_stats(app->rtc,&st);
+            /* F-03: read tailrtc stats strictly under app->rtc_mu */
+            tailrtc_stats_t st;
+            snapshot_rtc_stats(app, &st);
             snprintf(body_buf, body_buf_cap,
                 "{\"ok\":true,\"id\":\"%s\",\"framesSent\":%llu,\"framesEncoded\":%llu,\"bytesSent\":%llu,\"packetsSent\":%llu,\"rttMs\":%.2f,\"connected\":%s}",
                 sid,
                 (unsigned long long)st.frames_sent,
-                (unsigned long long)tr_media_frames_encoded(app->media),
+                (unsigned long long)(app->media ? tr_media_frames_encoded(app->media) : 0),
                 (unsigned long long)st.bytes_sent,
                 (unsigned long long)st.packets_sent,
                 st.rtt_ms,
@@ -925,7 +1335,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         }
 
         if ((strcmp(action, "audio") == 0 || strcmp(action, "stream") == 0) && strcmp(req->method, "POST") == 0) {
-            /* stream: accept no-op; audio: may carry SDP renegotiation */
+            /* stream: accept no-op; audio: may carry SDP renegotiation (F-03 / F-24) */
             char sdp[65536]; sdp[0] = '\0';
             if (req->body_len > 0 && (strstr(req->content_type, "application/json") != NULL || req->body[0] == '{')) {
                 json_get_string(req->body, "sdp", sdp, sizeof(sdp));
@@ -935,19 +1345,46 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 snprintf(body_buf, body_buf_cap, "{\"ok\":true,\"applied\":true}");
                 resp->status = 200; resp->content_type = "application/json; charset=utf-8"; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
-            /* SDP renegotiation (audio add) */
-            if (!app->rtc) { snprintf(body_buf, body_buf_cap, "{\"error\":\"no rtc\"}"); resp->status=500; resp->body=body_buf; resp->body_len=strlen(body_buf); return; }
             const char *ips[32]; char ipbuf2[32][64]; size_t nip2 = collect_host_ips(ips, ipbuf2, 32);
             char answer[65536]; memset(answer,0,sizeof(answer));
+
+            int has_rtc = 0;
+            int bad_sid = 0;
+            int rc = -1;
             pthread_mutex_lock(&app->mu);
-            int rc = tailrtc_renegotiate_offer(app->rtc, sdp, ips, nip2, answer, sizeof(answer));
-            pthread_mutex_unlock(&app->mu);
-            if (rc != 0) {
-                snprintf(app->last_error, sizeof(app->last_error), "renegotiate rc=%d", rc);
-                snprintf(body_buf, body_buf_cap, "{\"error\":\"renegotiate failed\",\"rc\":%d}", rc);
-                resp->status=500; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+            if (!app->have_offer || (sid[0] && app->session_id[0] && strcmp(sid, app->session_id) != 0)) {
+                bad_sid = 1;
+            } else {
+                /* F-24: arm 3s renegotiation grace window so transient state flicker does not tear down session */
+                app->renegotiate_until_ms = now_ms() + 3000ull;
+                pthread_mutex_lock(&app->rtc_mu);
+                if (app->rtc) {
+                    has_rtc = 1;
+                    rc = tailrtc_renegotiate_offer(app->rtc, sdp, ips, nip2, answer, sizeof(answer));
+                }
+                pthread_mutex_unlock(&app->rtc_mu);
+                if (has_rtc && rc == 0) {
+                    app->disconnected_since_ms = 0;
+                    __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
+                    maybe_start_audio_locked(app);
+                } else if (has_rtc) {
+                    snprintf(app->last_error, sizeof(app->last_error), "renegotiate rc=%d", rc);
+                }
             }
-            maybe_start_audio(app);
+            pthread_mutex_unlock(&app->mu);
+
+            if (bad_sid) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"session mismatch\",\"code\":\"not_found\"}");
+                resp->status=404; resp->content_type="application/json; charset=utf-8"; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+            }
+            if (!has_rtc) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"no rtc\"}");
+                resp->status=500; resp->content_type="application/json; charset=utf-8"; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+            }
+            if (rc != 0) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"renegotiate failed\",\"rc\":%d}", rc);
+                resp->status=500; resp->content_type="application/json; charset=utf-8"; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+            }
             char *escaped = (char *)malloc(strlen(answer) * 2 + 64);
             if (!escaped) { snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}"); resp->status=500; resp->body=body_buf; resp->body_len=strlen(body_buf); return; }
             json_escape(answer, escaped, strlen(answer) * 2 + 64);
@@ -961,13 +1398,91 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         }
 
         if (strcmp(req->method, "DELETE") == 0) {
-            /* stop session - best effort: just acknowledge */
+            /* F-19: non-blocking DELETE handler -- validate sid under app->mu, hibernate media
+             * immediately (<1ms), and delegate stop_audio + rtc retire to main loop (<=50ms). */
+            int matched = 0;
+            pthread_mutex_lock(&app->mu);
+            if (app->have_offer && (!sid[0] || strcmp(sid, app->session_id) == 0)) {
+                uint64_t cur_gen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&app->pending_teardown_gen, cur_gen, __ATOMIC_RELEASE);
+                __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
+                matched = 1;
+            }
+            pthread_mutex_unlock(&app->mu);
+            if (matched && app->media) {
+                tr_media_set_active(app->media, 0);
+            }
             snprintf(body_buf, body_buf_cap, "{\"ok\":true}");
             resp->status=200; resp->content_type="application/json; charset=utf-8"; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
         }
 
         snprintf(body_buf, body_buf_cap, "{\"error\":\"not found\",\"code\":\"not_found\"}");
         resp->status=404; resp->content_type="application/json; charset=utf-8"; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+    }
+
+    if (strcmp(path, "/api/capture") == 0 && strcmp(req->method, "GET") == 0) {
+        tr_media_capture_info ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.target_available = 1;
+        if (app->media) (void)tr_media_get_capture_info(app->media, &ci);
+        snprintf(body_buf, body_buf_cap,
+                 "{\"mode\":\"%s\",\"target\":\"%s\",\"rect\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d},\"target_available\":%s,\"probe\":\"%s\"}",
+                 ci.mode == 1 ? "window" : "desktop", ci.target,
+                 ci.x, ci.y, ci.w, ci.h,
+                 ci.target_available ? "true" : "false",
+                 ci.probe_rc == -2 ? "timeout" : "ok");
+        resp->status = 200; resp->content_type = "application/json; charset=utf-8";
+        resp->body = body_buf; resp->body_len = strlen(body_buf);
+        return;
+    }
+    if (strcmp(path, "/api/capture/mode") == 0 && strcmp(req->method, "POST") == 0) {
+        char mode[32] = {0};
+        char target[112] = {0};
+        json_get_string(req->body_len > 0 ? req->body : "{}", "mode", mode, sizeof(mode));
+        json_get_string(req->body_len > 0 ? req->body : "{}", "target", target, sizeof(target));
+        char sel[128] = {0};
+        if (strcmp(mode, "desktop") == 0) {
+            sel[0] = '\0';
+        } else if (strcmp(mode, "window") == 0) {
+            if (!target[0]) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"missing target\",\"code\":\"bad_target\"}");
+                resp->status = 400; resp->content_type = "application/json; charset=utf-8";
+                resp->body = body_buf; resp->body_len = strlen(body_buf);
+                return;
+            }
+            snprintf(sel, sizeof(sel), "%s", target);
+        } else {
+            snprintf(body_buf, body_buf_cap, "{\"error\":\"mode must be window or desktop\",\"code\":\"bad_mode\"}");
+            resp->status = 400; resp->content_type = "application/json; charset=utf-8";
+            resp->body = body_buf; resp->body_len = strlen(body_buf);
+            return;
+        }
+        if (!app->media || tr_media_set_capture_window(app->media, sel) != 0) {
+            snprintf(body_buf, body_buf_cap, "{\"error\":\"invalid selector\",\"code\":\"bad_target\"}");
+            resp->status = 400; resp->content_type = "application/json; charset=utf-8";
+            resp->body = body_buf; resp->body_len = strlen(body_buf);
+            return;
+        }
+        if (settings_save_capture(sel) != 0) {
+            snprintf(body_buf, body_buf_cap, "{\"error\":\"cannot save settings\",\"code\":\"save_failed\"}");
+            resp->status = 500; resp->content_type = "application/json; charset=utf-8";
+            resp->body = body_buf; resp->body_len = strlen(body_buf);
+            return;
+        }
+        app_log("capture mode set to %s (target=%s), persisted", sel[0] ? "window" : "desktop", sel);
+        tr_media_capture_info ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.target_available = 1;
+        if (app->media) (void)tr_media_get_capture_info(app->media, &ci);
+        snprintf(body_buf, body_buf_cap,
+                 "{\"mode\":\"%s\",\"target\":\"%s\",\"rect\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d},\"target_available\":%s,\"probe\":\"%s\"}",
+                 ci.mode == 1 ? "window" : "desktop", ci.target,
+                 ci.x, ci.y, ci.w, ci.h,
+                 ci.target_available ? "true" : "false",
+                 ci.probe_rc == -2 ? "timeout" : "ok");
+        resp->status = 200; resp->content_type = "application/json; charset=utf-8";
+        resp->body = body_buf; resp->body_len = strlen(body_buf);
+        return;
     }
 
     if (strncmp(path, "/api/displays", 13) == 0) {
@@ -1109,23 +1624,15 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             snprintf(body_buf, body_buf_cap, "{\"error\":\"method not allowed\"}");
             resp->status = 405; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
-        if (!app->rtc) {
-            snprintf(body_buf, body_buf_cap, "{\"error\":\"no rtc\"}");
-            resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
-        }
         /* extract SDP */
         char sdp[65536];
         sdp[0] = '\0';
         if (req->body_len > 0 && (strstr(req->content_type, "application/json") != NULL || req->body[0] == '{')) {
-            /* JSON: {"sdp":"...","type":"offer"} */
-            /* Need to unescape JSON string - our json_get_string handles basic escapes */
             if (json_get_string(req->body, "sdp", sdp, sizeof(sdp)) != 0) {
-                /* maybe the body is {"type":"offer","sdp":"..."} - same */
                 snprintf(body_buf, body_buf_cap, "{\"error\":\"missing sdp\"}");
                 resp->status = 400; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
         } else {
-            /* raw SDP */
             size_t n = req->body_len < sizeof(sdp)-1 ? req->body_len : sizeof(sdp)-1;
             memcpy(sdp, req->body, n); sdp[n] = '\0';
         }
@@ -1138,71 +1645,105 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         size_t nip = collect_host_ips(ips, ipbuf3, 32);
         char answer[65536];
         memset(answer, 0, sizeof(answer));
+        char session_id_resp[64] = {0};
 
         pthread_mutex_lock(&app->mu);
         int rc = -1;
-        if (app->have_offer) {
-            /* New browser tab / mobile reconnect: tear down previous session cleanly */
-            app_log("new /api/offer from %s: resetting previous session %s",
-                    req->remote_ip[0] ? req->remote_ip : "unknown", app->session_id);
-            /* T4: release any held modifiers before the old session is discarded. */
-            if (app->x11) x11_text_release_all_modifiers(app->x11);
-            stop_audio(app);
-            pthread_mutex_lock(&app->rtc_mu);
-            if (app->rtc) {
-                tailrtc_destroy(app->rtc);
-                app->rtc = NULL;
+        int has_rtc_inst = 0;
+        pthread_mutex_lock(&app->rtc_mu);
+        has_rtc_inst = (app->rtc != NULL);
+        pthread_mutex_unlock(&app->rtc_mu);
+
+        /* F-06 / F-07 / F-14: bump generation atomically & enqueue old_rtc for main-loop retire
+         * (never calling tailrtc_destroy inside app->mu or on the HTTP thread!). */
+        if (app->have_offer || !has_rtc_inst) {
+            uint64_t ngen = __atomic_add_fetch(&app->active_rtc_gen, 1, __ATOMIC_ACQ_REL);
+            if (app->have_offer) {
+                app_log("new /api/offer from %s: replacing session %s (new_gen=%llu)",
+                        req->remote_ip[0] ? req->remote_ip : "unknown",
+                        app->session_id, (unsigned long long)ngen);
+                release_x11_modifiers_safe(app);
+                stop_audio_locked(app);
             }
-            app->rtc = create_rtc_instance(app);
-            pthread_mutex_unlock(&app->rtc_mu);
+            rotate_rtc_instance_locked(app, ngen);
             app->have_offer = 0;
-            /* Nothing is cleared here on purpose.  clip_last_seen_ver (text the
-             * viewer itself posted, or a cleared clipboard) and
-             * clip_last_pushed_ver (already delivered to a viewer) both survive
-             * a session replacement: the new viewer is not sent content an
-             * earlier viewer already received, and never gets the viewer's own
-             * text pushed back.  A change missed while no viewer was connected
-             * still reaches the next one, because an unsuccessful send never
-             * advances the pushed version. */
         }
+
+        uint64_t cur_gen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+        uint64_t now = now_ms();
+        __atomic_store_n(&app->connected_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_connect_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_disc_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_teardown_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->sent_video_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_idr_gen, cur_gen, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->idr_retry_step, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->next_idr_retry_ms, now + 50ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->last_rtc_ok_ms, now, __ATOMIC_RELEASE);
+        app->disconnected_since_ms = 0;
+        app->renegotiate_until_ms = 0;
+
+        pthread_mutex_lock(&app->rtc_mu);
         if (app->rtc) {
+            has_rtc_inst = 1;
             rc = tailrtc_handle_offer(app->rtc, sdp, ips, nip, answer, sizeof(answer));
-            if (rc == 0) {
-                app->have_offer = 1;
-                app->session_seq++;
-                snprintf(app->session_id, sizeof(app->session_id), "sess-%u-%u-%u",
-                         (unsigned)getpid(), (unsigned)app->port, (unsigned)app->session_seq);
-                if (app->media) tr_media_request_keyframe(app->media);
+        } else {
+            has_rtc_inst = 0;
+        }
+        pthread_mutex_unlock(&app->rtc_mu);
+
+        if (!has_rtc_inst) {
+            pthread_mutex_unlock(&app->mu);
+            snprintf(body_buf, body_buf_cap, "{\"error\":\"no rtc\"}");
+            resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf);
+            return;
+        }
+
+        if (rc == 0) {
+            app->have_offer = 1;
+            app->offer_ms = now_ms();
+            app->session_seq++;
+            snprintf(app->session_id, sizeof(app->session_id), "sess-%u-%u-%u",
+                     (unsigned)getpid(), (unsigned)app->port, (unsigned)app->session_seq);
+            snprintf(session_id_resp, sizeof(session_id_resp), "%s", app->session_id);
+            app->last_error[0] = '\0';
+            __atomic_store_n(&app->media_active_flag, 1, __ATOMIC_RELEASE);
+            if (app->media) {
+                tr_media_set_active(app->media, 1);
+                tr_media_request_keyframe(app->media);
             }
+            maybe_start_audio_locked(app);
+        } else {
+            /* Invalid SDP / offer negotiation failed: revert to PAUSED_IDLE and install clean rtc */
+            snprintf(app->last_error, sizeof(app->last_error), "handle_offer rc=%d", rc);
+            __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->pending_idr_gen, 0, __ATOMIC_RELEASE);
+            if (app->media) tr_media_set_active(app->media, 0);
+            uint64_t rgen = __atomic_add_fetch(&app->active_rtc_gen, 1, __ATOMIC_ACQ_REL);
+            rotate_rtc_instance_locked(app, rgen);
         }
         pthread_mutex_unlock(&app->mu);
 
         if (rc != 0) {
-            snprintf(app->last_error, sizeof(app->last_error), "handle_offer rc=%d", rc);
             snprintf(body_buf, body_buf_cap, "{\"error\":\"offer failed\",\"rc\":%d}", rc);
             resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
-        app->last_error[0] = '\0';
-        /* Start audio capture only when the negotiated session includes audio. */
-        maybe_start_audio(app);
-        /* build JSON response */
+
         char *escaped = (char *)malloc(strlen(answer) * 2 + 64);
         if (!escaped) {
             snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}");
             resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
         json_escape(answer, escaped, strlen(answer) * 2 + 64);
-        /* Use malloc'd body via static trick: copy into body_buf if fits, else truncate */
         size_t need = strlen(escaped) + 64;
         if (need < body_buf_cap) {
-            snprintf(body_buf, body_buf_cap, "{\"type\":\"answer\",\"sdp\":\"%s\",\"sessionID\":\"%s\"}", escaped, app->session_id);
+            snprintf(body_buf, body_buf_cap, "{\"type\":\"answer\",\"sdp\":\"%s\",\"sessionID\":\"%s\"}", escaped, session_id_resp);
             free(escaped);
             resp->status = 200;
             resp->content_type = "application/json; charset=utf-8";
             resp->body = body_buf;
             resp->body_len = strlen(body_buf);
         } else {
-            /* too big for stack buf - should not happen, but handle */
             free(escaped);
             snprintf(body_buf, body_buf_cap, "{\"error\":\"answer too large\"}");
             resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf);
@@ -1231,9 +1772,11 @@ static void usage(void) {
     fprintf(stderr,
         "trlinux - TailRemote Linux host (module 3)\n"
         "Usage:\n"
-        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground]\n"
+        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground] [--capture-window SELECTOR]\n"
         "  trlinux status [--json] [--state PATH]\n"
-        "  trlinux stop [--json] [--state PATH]\n");
+        "  trlinux stop [--json] [--state PATH]\n"
+        "    --capture-window SELECTOR : capture region = target window content bounds\n"
+        "      (\"active\", \"0x<id>\"/\"<dec>\", \"title:SUB\"; omit = full desktop)\n");
 }
 
 static const char *get_arg(int argc, char **argv, const char *name) {
@@ -1266,7 +1809,7 @@ static int do_status(const char *state_path, int json_out) {
     int alive = pid_alive(pid);
     /* try HTTP probe */
     int http_ok = 0;
-    char http_body[4096]; http_body[0] = '\0';
+    char http_body[8192]; http_body[0] = '\0';
     if (alive && port > 0) {
         /* simple probe via curl-less raw socket */
         int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1287,7 +1830,7 @@ static int do_status(const char *state_path, int json_out) {
                              probe_ip, (unsigned)port);
                 }
                 send(fd, req, strlen(req), MSG_NOSIGNAL);
-                char buf[4096]; ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
+                char buf[8192]; ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
                 if (n > 0) {
                     buf[n] = '\0';
                     char *body = strstr(buf, "\r\n\r\n");
@@ -1299,7 +1842,6 @@ static int do_status(const char *state_path, int json_out) {
     }
     if (json_out) {
         if (http_ok) {
-            /* print the status body but augment */
             printf("%s\n", http_body);
         } else {
             printf("{\"ok\":%s,\"running\":%s,\"pid\":%d,\"port\":%u,\"display\":\"%s\",\"state\":\"%s\"}\n",
@@ -1331,8 +1873,6 @@ static int do_stop(const char *state_path, int json_out) {
             usleep(100000);
         }
     }
-    /* also cleanup any Xvfb on the display from state? only if we own it - unknown; best effort */
-    /* try to reap */
     waitpid(pid, NULL, WNOHANG);
     remove_state_file(state_path);
     if (json_out) printf("{\"ok\":true,\"stopped\":true,\"pid\":%d,\"was_alive\":%s}\n", (int)pid, was_alive?"true":"false");
@@ -1340,9 +1880,160 @@ static int do_stop(const char *state_path, int json_out) {
     return 0;
 }
 
+/* Main-loop 50ms session state-machine & watchdog coordinator (F-02 / F-06 / F-07 / F-18 / F-19 / F-24).
+ * Serializes all generation-stamped callback events and timeouts under app->mu,
+ * detaching old tailrtc_t instances to retire_mu without calling tailrtc_destroy under lock. */
+static void session_housekeeping_tick(app_t *app) {
+    if (!app) return;
+    if (pthread_mutex_trylock(&app->mu) != 0) return;
+
+    uint64_t now = now_ms();
+    uint64_t cur_gen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+    int do_hibernate = 0;
+    const char *reason = NULL;
+
+    if (app->have_offer && cur_gen > 0) {
+        /* 1) Confirm pending on_connected for cur_gen (F-07 / P0-4) */
+        if (__atomic_load_n(&app->pending_connect_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            __atomic_store_n(&app->pending_connect_gen, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->media_active_flag, 1, __ATOMIC_RELEASE);
+            app->disconnected_since_ms = 0;
+            if (app->media) {
+                tr_media_set_active(app->media, 1);
+                tr_media_request_keyframe(app->media);
+            }
+        }
+
+        /* 2) Check explicit HTTP DELETE teardown for cur_gen (F-19) */
+        if (__atomic_load_n(&app->pending_teardown_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            do_hibernate = 1;
+            reason = "http DELETE session";
+        }
+
+        /* 3) Check generation-stamped on_disconnected callback for cur_gen (F-07 / F-24) */
+        if (!do_hibernate && __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+            int defer_for_reneg = 0;
+            if (app->renegotiate_until_ms > 0 && now < app->renegotiate_until_ms) {
+                tailrtc_stats_t rst;
+                if (snapshot_rtc_stats(app, &rst) && (rst.connected || rst.ice_connected || rst.dtls_connected)) {
+                    defer_for_reneg = 1;
+                }
+            }
+            if (!defer_for_reneg) {
+                do_hibernate = 1;
+                reason = "peer disconnected";
+            }
+        }
+
+        /* 4) Check connecting (20s) and silent-disconnect / send-stall (5s) watchdogs (F-07 / F-18) */
+        if (!do_hibernate) {
+            int ever_conn = (__atomic_load_n(&app->connected_gen, __ATOMIC_ACQUIRE) == cur_gen);
+            int got_stats = 0;
+            tailrtc_stats_t st;
+            memset(&st, 0, sizeof(st));
+            if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+                if (app->rtc && app->rtc_gen == cur_gen) {
+                    tailrtc_get_stats(app->rtc, &st);
+                    got_stats = 1;
+                }
+                pthread_mutex_unlock(&app->rtc_mu);
+            }
+            if (got_stats && st.connected) {
+                if (!ever_conn) {
+                    __atomic_store_n(&app->connected_gen, cur_gen, __ATOMIC_RELEASE);
+                    ever_conn = 1;
+                }
+                __atomic_store_n(&app->last_rtc_ok_ms, now, __ATOMIC_RELEASE);
+                app->disconnected_since_ms = 0;
+            }
+
+            if (!ever_conn) {
+                if (app->offer_ms > 0 && now > app->offer_ms &&
+                    (now - app->offer_ms) > app->connect_timeout_ms) {
+                    /* F-07: re-verify connected_gen inside same app->mu critical section */
+                    if (__atomic_load_n(&app->connected_gen, __ATOMIC_ACQUIRE) != cur_gen) {
+                        do_hibernate = 1;
+                        reason = "connecting timeout >20s";
+                    }
+                }
+            } else if (!(app->renegotiate_until_ms > 0 && now < app->renegotiate_until_ms)) {
+                if (got_stats) {
+                    if (!st.connected) {
+                        if (app->disconnected_since_ms == 0) {
+                            app->disconnected_since_ms = now;
+                        } else if (now > app->disconnected_since_ms &&
+                                   (now - app->disconnected_since_ms) > app->disc_timeout_ms) {
+                            do_hibernate = 1;
+                            reason = "silent ice disconnect >5s";
+                        }
+                    }
+                } else {
+                    /* F-18: rtc_mu trylock contended -- do NOT blindly treat as alive forever;
+                     * check atomic last_rtc_ok_ms so stalled sends cannot starve 5s cleanup. */
+                    uint64_t last_ok = __atomic_load_n(&app->last_rtc_ok_ms, __ATOMIC_ACQUIRE);
+                    if (last_ok > 0 && now > last_ok && (now - last_ok) > app->disc_timeout_ms) {
+                        do_hibernate = 1;
+                        reason = "rtc send stalled >5s";
+                    }
+                }
+            }
+
+            /* 5) F-02: First-IDR / dropped-IDR stepped retry (50/100/250/500ms) on static desktop */
+            if (!do_hibernate && ever_conn &&
+                __atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE) &&
+                (__atomic_load_n(&app->sent_video_gen, __ATOMIC_ACQUIRE) != cur_gen ||
+                 __atomic_load_n(&app->pending_idr_gen, __ATOMIC_ACQUIRE) == cur_gen)) {
+                uint64_t due = __atomic_load_n(&app->next_idr_retry_ms, __ATOMIC_ACQUIRE);
+                if (due == 0 || now >= due) {
+                    static const uint64_t backoff_ms[4] = {50ull, 100ull, 250ull, 500ull};
+                    int step = __atomic_load_n(&app->idr_retry_step, __ATOMIC_ACQUIRE);
+                    if (step < 0) step = 0;
+                    uint64_t delay = backoff_ms[step < 3 ? step : 3];
+                    __atomic_store_n(&app->idr_retry_step, step < 3 ? step + 1 : 3, __ATOMIC_RELEASE);
+                    __atomic_store_n(&app->next_idr_retry_ms, now + delay, __ATOMIC_RELEASE);
+                    if (app->media) {
+                        tr_media_request_keyframe(app->media);
+                    }
+                }
+            }
+        }
+    }
+
+    if (do_hibernate) {
+        app_log("session %s cleanup (%s)", app->session_id[0] ? app->session_id : "-", reason ? reason : "cleanup");
+        __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_idr_gen, 0, __ATOMIC_RELEASE);
+        /* Stop capture & encode first so encode thread stops contending on rtc_mu */
+        if (app->media) tr_media_set_active(app->media, 0);
+        release_x11_modifiers_safe(app);
+        stop_audio_locked(app);
+
+        uint64_t ngen = __atomic_add_fetch(&app->active_rtc_gen, 1, __ATOMIC_ACQ_REL);
+        rotate_rtc_instance_locked(app, ngen);
+
+        app->have_offer = 0;
+        app->session_id[0] = '\0';
+        __atomic_store_n(&app->connected_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_connect_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_disc_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_teardown_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->sent_video_gen, 0, __ATOMIC_RELEASE);
+        app->offer_ms = 0;
+        app->disconnected_since_ms = 0;
+        app->renegotiate_until_ms = 0;
+    }
+
+    pthread_mutex_unlock(&app->mu);
+}
 
 static void clipboard_push_tick(app_t *app) {
-    if (!app || !app->have_offer) return;
+    if (!app) return;
+    int active_offer = 0;
+    pthread_mutex_lock(&app->mu);
+    active_offer = app->have_offer;
+    pthread_mutex_unlock(&app->mu);
+    if (!active_offer) return;
+
     uint64_t seen = __atomic_load_n(&app->clip_last_seen_ver, __ATOMIC_ACQUIRE);
     uint64_t pushed = __atomic_load_n(&app->clip_last_pushed_ver, __ATOMIC_ACQUIRE);
     int inited = __atomic_load_n(&app->clip_monitor_inited, __ATOMIC_ACQUIRE);
@@ -1417,7 +2108,10 @@ static void clipboard_push_tick(app_t *app) {
     if (should_send && msg) {
         int sr = -1;
         if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
-            if (app->rtc) sr = tailrtc_send_datachannel(app->rtc, msg, strlen(msg));
+            uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+            if (app->rtc && app->rtc_gen == agen) {
+                sr = tailrtc_send_datachannel(app->rtc, msg, strlen(msg));
+            }
             pthread_mutex_unlock(&app->rtc_mu);
         } else {
             free(msg);
@@ -1427,7 +2121,6 @@ static void clipboard_push_tick(app_t *app) {
         if (sr == 0) {
             __atomic_store_n(&app->clip_last_pushed_ver, v, __ATOMIC_RELEASE);
         }
-        /* sr -1/-2 (not connected): not marked pushed, retry next tick */
     }
     free(msg);
     free(text);
@@ -1467,6 +2160,10 @@ static void settings_load(void) {
     int w = (int)json_get_number(buf, "width", 0);
     int h = (int)json_get_number(buf, "height", 0);
     if (settings_valid(w, h)) { g_width = w; g_height = h; }
+    /* persisted window-capture mode; the CLI flag wins when given */
+    if (!g_capture_window[0]) {
+        json_get_string(buf, "captureWindow", g_capture_window, sizeof(g_capture_window));
+    }
 }
 
 static int settings_save(int w, int h) {
@@ -1474,9 +2171,20 @@ static int settings_save(int w, int h) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", display_settings_path());
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f, "{\"width\":%d,\"height\":%d}\n", w, h);
+    if (g_capture_window[0]) {
+        fprintf(f, "{\"width\":%d,\"height\":%d,\"captureWindow\":\"%s\"}\n", w, h, g_capture_window);
+    } else {
+        fprintf(f, "{\"width\":%d,\"height\":%d}\n", w, h);
+    }
     fclose(f);
     return rename(tmp, display_settings_path());
+}
+
+/* Persist the capture mode next to width/height so a service restart keeps
+ * the single-app window mode the owner enabled. */
+static int settings_save_capture(const char *selector) {
+    snprintf(g_capture_window, sizeof(g_capture_window), "%s", selector ? selector : "");
+    return settings_save(g_width, g_height);
 }
 
 /* The mode reply must reach the viewer before the host stops, so the stop is
@@ -1493,6 +2201,9 @@ static int run_server(app_t *app, int foreground, int json_out) {
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
 
+    app->connect_timeout_ms = env_timeout_ms("TRLINUX_CONNECT_TIMEOUT_MS", 20000ull, 1000ull, 60000ull);
+    app->disc_timeout_ms = env_timeout_ms("TRLINUX_DISC_TIMEOUT_MS", 5000ull, 500ull, 30000ull);
+
     /* Start Xvfb */
     settings_load();
     app_log("display size %dx%d (settings %s)", g_width, g_height, display_settings_path());
@@ -1500,10 +2211,11 @@ static int run_server(app_t *app, int foreground, int json_out) {
     /* The viewer draws its own cursor; hide the X pointer so the captured
      * desktop does not show a second one. Only on a display we own. */
     if (app->xvfb_started_by_us) x11_hide_pointer(app->display_name);
-    /* even if not ready, try to continue - tr_media may retry? tr_media_create will try to open */
 
-    /* Create tailrtc */
-    app->rtc = create_rtc_instance(app);
+    /* Create initial generation-1 tailrtc instance */
+    __atomic_store_n(&app->active_rtc_gen, 1, __ATOMIC_RELEASE);
+    app->rtc_gen = 1;
+    app->rtc = create_rtc_instance(app, 1, &app->rtc_ctx);
     if (!app->rtc) {
         fprintf(stderr, "tailrtc_create failed\n");
         xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
@@ -1539,7 +2251,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (app->session_pid > 0) app_log("session started pid=%d cmd=%s", (int)app->session_pid, app->session_cmd);
     }
 
-    /* Create media */
+    /* Create media (two-tier demand + XDamage gating; F-04 / F-22) */
     tr_media_config mcfg;
     memset(&mcfg, 0, sizeof(mcfg));
     mcfg.display_name = app->display_name;
@@ -1547,13 +2259,23 @@ static int run_server(app_t *app, int foreground, int json_out) {
     mcfg.fps = 30;
     mcfg.bitrate_kbps = 2000;
     mcfg.keyint_sec = 2;
+    mcfg.capture_window = g_capture_window[0] ? g_capture_window : NULL;
     mcfg.on_frame = on_media_frame;
     mcfg.on_log = on_media_log;
     mcfg.user = app;
+    mcfg.start_paused = 1;
+    mcfg.skip_clean_frames = 1;
+    mcfg.idle_keepalive_ms = 1000;
+    mcfg.enc_threads = 2;
+    mcfg.disable_cursor_overlay = 0; /* F-22: preserve cursor shape overlay on captured frames */
+    mcfg.track_cursor_moves = app->xvfb_started_by_us ? 0 : 1;
+
     app->media = tr_media_create(&mcfg);
     if (!app->media) {
         fprintf(stderr, "tr_media_create failed\n");
         tailrtc_destroy(app->rtc); app->rtc = NULL;
+        rtc_cb_leave(app->rtc_ctx); app->rtc_ctx = NULL;
+        drain_rtc_retire_queue(app, 1);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -1579,7 +2301,13 @@ static int run_server(app_t *app, int foreground, int json_out) {
         fprintf(stderr, "httpd start failed on %s:%u\n", app->bind_addr, (unsigned)app->port);
         if (app->httpd) { tr_httpd_destroy(app->httpd); app->httpd = NULL; }
         tr_media_destroy(app->media); app->media = NULL;
-        tailrtc_destroy(app->rtc); app->rtc = NULL;
+        pthread_mutex_lock(&app->rtc_mu);
+        tailrtc_t *ertc = app->rtc; rtc_cb_ctx_t *ectx = app->rtc_ctx;
+        app->rtc = NULL; app->rtc_ctx = NULL; app->rtc_gen = 0;
+        pthread_mutex_unlock(&app->rtc_mu);
+        if (ertc) tailrtc_destroy(ertc);
+        if (ectx) rtc_cb_leave(ectx);
+        drain_rtc_retire_queue(app, 1);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -1589,12 +2317,18 @@ static int run_server(app_t *app, int foreground, int json_out) {
     }
     app->port = tr_httpd_port(app->httpd);
 
-    /* Start media capture+encode */
+    /* Start media capture+encode (F-04: preserves any active=1 set by early /api/offer!) */
     if (tr_media_start(app->media) != 0) {
         fprintf(stderr, "tr_media_start failed\n");
         tr_httpd_stop(app->httpd); tr_httpd_destroy(app->httpd); app->httpd = NULL;
         tr_media_destroy(app->media); app->media = NULL;
-        tailrtc_destroy(app->rtc); app->rtc = NULL;
+        pthread_mutex_lock(&app->rtc_mu);
+        tailrtc_t *ertc = app->rtc; rtc_cb_ctx_t *ectx = app->rtc_ctx;
+        app->rtc = NULL; app->rtc_ctx = NULL; app->rtc_gen = 0;
+        pthread_mutex_unlock(&app->rtc_mu);
+        if (ertc) tailrtc_destroy(ertc);
+        if (ectx) rtc_cb_leave(ectx);
+        drain_rtc_retire_queue(app, 1);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -1636,21 +2370,42 @@ static int run_server(app_t *app, int foreground, int json_out) {
         }
     }
 
+    unsigned int loop_tick = 0;
     while (app->running) {
-        usleep(200000);
-        clipboard_push_tick(app);
+        usleep(50000); /* 50ms tick for fast retire/DELETE/IDR-retry with <0.01% idle CPU */
+        session_housekeeping_tick(app);
+        drain_rtc_retire_queue(app, 0); /* F-06: destroy retired tailrtc_t with ZERO locks held */
+        loop_tick++;
+        if ((loop_tick & 3u) == 0u) {
+            clipboard_push_tick(app); /* 200ms cadence preserved */
+        }
     }
 
     app_log("stopping...");
     /* cleanup */
+    __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&app->active_rtc_gen, 1, __ATOMIC_ACQ_REL);
     tr_media_stop(app->media);
-    stop_audio(app);
+    pthread_mutex_lock(&app->mu);
+    stop_audio_locked(app);
+    pthread_mutex_unlock(&app->mu);
     tr_httpd_stop(app->httpd);
     tr_httpd_destroy(app->httpd); app->httpd = NULL;
     tr_media_destroy(app->media); app->media = NULL;
+
+    tailrtc_t *final_rtc = NULL;
+    rtc_cb_ctx_t *final_ctx = NULL;
     pthread_mutex_lock(&app->rtc_mu);
-    if (app->rtc) { tailrtc_destroy(app->rtc); app->rtc = NULL; }
+    final_rtc = app->rtc;
+    final_ctx = app->rtc_ctx;
+    app->rtc = NULL;
+    app->rtc_ctx = NULL;
+    app->rtc_gen = 0;
     pthread_mutex_unlock(&app->rtc_mu);
+    if (final_rtc) tailrtc_destroy(final_rtc);
+    if (final_ctx) rtc_cb_leave(final_ctx);
+    drain_rtc_retire_queue(app, 1);
+
     if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
     if (app->input) { tr_input_close(app->input); app->input = NULL; }
     tr_clipboard_stop();
@@ -1693,12 +2448,15 @@ static int do_start(int argc, char **argv) {
     const char *state_s = get_arg(argc, argv, "--state");
     const char *allow_cidr_s = get_arg(argc, argv, "--allow-cidr");
     const char *session_s = get_arg(argc, argv, "--session");
+    const char *capture_window_s = get_arg(argc, argv, "--capture-window");
     int no_token = has_flag(argc, argv, "--no-token");
 
     app_t *app = &g_app;
     memset(app, 0, sizeof(*app));
     pthread_mutex_init(&app->mu, NULL);
     pthread_mutex_init(&app->rtc_mu, NULL);
+    pthread_mutex_init(&app->retire_mu, NULL);
+    pthread_mutex_init(&app->input_mu, NULL);
     app->port = port_s ? (uint16_t)atoi(port_s) : 18989;
     strncpy(app->bind_addr, bind_s ? bind_s : "127.0.0.1", sizeof(app->bind_addr)-1);
     strncpy(app->display_name, display_s ? display_s : ":97", sizeof(app->display_name)-1);
@@ -1709,6 +2467,11 @@ static int do_start(int argc, char **argv) {
     if (state_s) strncpy(app->state_path, state_s, sizeof(app->state_path)-1);
     else default_state_path(app->state_path, sizeof(app->state_path));
     if (session_s && session_s[0]) strncpy(app->session_cmd, session_s, sizeof(app->session_cmd)-1);
+    /* CLI window-capture selector wins over the persisted display.json one
+     * (settings_load runs later in run_server and skips a non-empty flag). */
+    if (capture_window_s) {
+        snprintf(g_capture_window, sizeof(g_capture_window), "%s", capture_window_s);
+    }
 
     /* T1: --bind must be a legal IPv4 literal (no fallback to wildcard). */
     if (bind_s && bind_s[0]) {

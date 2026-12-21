@@ -40,9 +40,26 @@ target_link_libraries(tr_media PUBLIC
 if(M_LIB)
   target_link_libraries(tr_media PUBLIC ${M_LIB})
 endif()
+if(NOT MSVC)
+  target_compile_options(tr_media PRIVATE -Wall -Wextra -Werror)
+endif()
 
 add_executable(tr_media_test tr_media_test.c)
 target_link_libraries(tr_media_test PRIVATE tr_media)
+
+add_executable(tr_capture_bounds_test tr_capture_bounds_test.c)
+target_link_libraries(tr_capture_bounds_test PRIVATE tr_media)
+
+add_executable(tr_media_idle_test tr_media_idle_test.c)
+target_link_libraries(tr_media_idle_test PRIVATE tr_media Threads::Threads)
+if(NOT MSVC)
+  target_compile_options(tr_media_idle_test PRIVATE -Wall -Wextra -Werror)
+endif()
+
+enable_testing()
+add_test(NAME tr_media_test COMMAND tr_media_test)
+add_test(NAME tr_capture_bounds_test COMMAND tr_capture_bounds_test)
+add_test(NAME tr_media_idle_test COMMAND tr_media_idle_test)
 
 # --- tr_audio (module audio) ---
 add_library(tr_audio STATIC tr_audio.c tr_audio.h)

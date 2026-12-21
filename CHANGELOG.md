@@ -1,3 +1,24 @@
+## [2.3.1-easytier.2] - 2026-12-21 (JeffyCN Fork)
+
+### Added
+- Add optional window-following capture mode (`--capture-window`,
+  `GET /api/capture`, `POST /api/capture/mode`) to `linux/` (`trlinux`):
+  tracks target window content bounds every tick, insets
+  `_GTK_FRAME_EXTENTS` shadow margins, patches ARGB corner alpha,
+  coalesces x264 reopens on resize, and holds the last frame on target
+  loss. Includes `tr_capture_bounds_test`.
+
+### Fixed
+- Hibernate `trlinux` capture and encode threads when no WebRTC viewer
+  is connected (`start_paused=1`) and gate frames with `XDamageSubtract`
+  plus `XDamageReportDeltaRectangles` (`skip_clean_frames=1`), with a
+  1 fps static keepalive and bounded connecting/disconnect watchdogs.
+- Isolate `tailrtc` callback generations and safely retire replaced
+  instances outside mutexes to prevent deadlocks and stale disconnects.
+- Refresh window geometry in paused mode via the capture thread, fix
+  SPS/PPS header allocation bounds in `tr_encoder_open`, stop audio
+  capture on disconnect, and cap default x264 threads to 2.
+
 ## [2.3.1-easytier.1] - 2026-12-20 (JeffyCN Fork)
 
 ### Added

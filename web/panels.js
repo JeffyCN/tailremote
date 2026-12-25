@@ -535,6 +535,28 @@ export function installPanels({
       if (modeButtons[1]) modeButtons[1].setAttribute('aria-pressed', String(Boolean(isSaver)));
     };
     content.append(el('p', t('panel.streamModeDesc'), 'sub'));
+    if (getHost()?.tileStreamSupported) {
+      let transportPref = 'auto';
+      try {
+        transportPref = localStorage.getItem('tr.streamMode') || 'auto';
+      } catch {}
+      segmentedField(
+        content,
+        'Transport',
+        [
+          ['auto', 'Auto'],
+          ['tiles', 'Tiles'],
+          ['h264', 'H.264'],
+        ],
+        transportPref,
+        (value) => {
+          try {
+            localStorage.setItem('tr.streamMode', value);
+          } catch {}
+          connect();
+        },
+      );
+    }
     segmentedField(
       content,
       t('panel.statsHud'),
@@ -706,6 +728,19 @@ export function installPanels({
       previousSender = record;
     }
     async function readReceiver(session) {
+      if (session.streamMode === 'tiles') {
+        const st = session.tileRenderer?.stats;
+        if (st) {
+          receiver.textContent = join(
+            'Tiles (Canvas 2D)',
+            st.width && st.height && `${st.width} x ${st.height}`,
+            `${st.framesRendered} frames`,
+          );
+        } else {
+          receiver.textContent = 'Tiles (Canvas 2D)';
+        }
+        return;
+      }
       const report = await session.pc.getStats();
       if (session !== getCurrent() || !panel.open || !details.isConnected) return;
       const inbound = [...report.values()].find(

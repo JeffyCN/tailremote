@@ -20,6 +20,7 @@
     <link rel="modulepreload" href="/input-sender.js" />
     <link rel="modulepreload" href="/mobile-ui.js" />
     <link rel="modulepreload" href="/panels.js" />
+    <link rel="modulepreload" href="/tiles.js" />
     <link rel="modulepreload" href="/transfer.js" />
     <link rel="modulepreload" href="/transfer-clipboard.js" />
     <link rel="modulepreload" href="/transfer-queue.js" />
@@ -42,6 +43,7 @@
       <div id="stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
         <div id="desktopExtent" aria-hidden="true" hidden></div>
         <video id="screen" autoplay muted playsinline></video>
+        <canvas id="tileScreen" hidden></canvas>
         <div id="touchCursor" aria-hidden="true" hidden>
           <svg viewBox="0 0 24 24" width="24" height="24">
             <path

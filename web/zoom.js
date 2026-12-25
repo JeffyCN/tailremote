@@ -1,5 +1,5 @@
-// Only the video moves. The same cached rectangle maps local input to the remote desktop.
-export function createZoom(stage, video) {
+// Only the active surface (video or tileCanvas) moves. The same cached rectangle maps local input to the remote desktop.
+export function createZoom(stage, video, tileCanvas = document.getElementById('tileScreen')) {
   let viewport, frame, baseWidth, baseHeight, savedZoom = null;
   let scale = 1,
     maxScale = 1,
@@ -13,20 +13,33 @@ export function createZoom(stage, video) {
     kbUserPanned = false,
     kbPanTimer = null;
 
+  function activeSurface() {
+    return tileCanvas && !tileCanvas.hidden ? tileCanvas : video;
+  }
+
+  function surfaceSize(surface) {
+    if (surface === video) {
+      return { w: video.videoWidth || 0, h: video.videoHeight || 0 };
+    }
+    return { w: surface?.width || 0, h: surface?.height || 0 };
+  }
+
   function clearKbPan() {
     if (kbPanTimer) {
       clearTimeout(kbPanTimer);
       kbPanTimer = null;
     }
     video.classList?.remove('kb-pan');
+    tileCanvas?.classList?.remove('kb-pan');
   }
 
   function startKbPan() {
     clearKbPan();
-    video.classList?.add('kb-pan');
+    const surface = activeSurface();
+    surface.classList?.add('kb-pan');
     kbPanTimer = setTimeout(() => {
       kbPanTimer = null;
-      video.classList?.remove('kb-pan');
+      surface.classList?.remove('kb-pan');
     }, 240);
     kbPanTimer?.unref?.();
   }
@@ -57,7 +70,7 @@ export function createZoom(stage, video) {
     const x = offset(point.x - viewport.left - u * width, viewport.width, width);
     const y = offsetY(point.y - viewport.top - v * height, viewport.height, height);
     frame = { left: viewport.left + x, top: viewport.top + y, width, height };
-    video.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + scale + ')';
+    activeSurface().style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + scale + ')';
     if (scale > 1) {
       const mid = center(viewport);
       const shift = keyboardInset > 0 && !kbUserPanned ? autoKbShiftY : 0;
@@ -80,7 +93,9 @@ export function createZoom(stage, video) {
 
   function measure() {
     const next = stage.getBoundingClientRect();
-    if (!next.width || !next.height || !video.videoWidth || !video.videoHeight) {
+    const surface = activeSurface();
+    const { w: sW, h: sH } = surfaceSize(surface);
+    if (!next.width || !next.height || !sW || !sH) {
       frame = null;
       scale = maxScale = 1;
       onChange?.();
@@ -99,8 +114,8 @@ export function createZoom(stage, video) {
       pixelRatio = scale > 1 ? (frame.width / sourceWidth) * dpr : 0;
     } else if (
       savedZoom &&
-      savedZoom.sourceWidth === video.videoWidth &&
-      savedZoom.sourceHeight === video.videoHeight
+      savedZoom.sourceWidth === sW &&
+      savedZoom.sourceHeight === sH
     ) {
       ({ u, v, pixelRatio } = savedZoom);
     } else {
@@ -108,15 +123,15 @@ export function createZoom(stage, video) {
     }
     viewport = next;
     dpr = window.devicePixelRatio;
-    sourceWidth = video.videoWidth;
-    sourceHeight = video.videoHeight;
+    sourceWidth = sW;
+    sourceHeight = sH;
     const fit = Math.min(next.width / sourceWidth, next.height / sourceHeight);
     // Allow generous pinch zoom on phones even in landscape or 1x streams.
     maxScale = Math.max(5, 2 / (fit * dpr));
     baseWidth = sourceWidth * fit;
     baseHeight = sourceHeight * fit;
-    video.style.width = baseWidth + 'px';
-    video.style.height = baseHeight + 'px';
+    surface.style.width = baseWidth + 'px';
+    surface.style.height = baseHeight + 'px';
     clearKbPan();
     autoKbShiftY = 0;
     const nextScale = pixelRatio ? pixelRatio / (fit * dpr) : 1;
@@ -223,6 +238,7 @@ export function createZoom(stage, video) {
     },
     zoomAt,
     setKeyboardInset,
+    measure,
     panBy(dx, dy) {
       if (frame && (scale > 1 || keyboardInset > 0)) {
         clearKbPan();
@@ -238,6 +254,7 @@ export function createZoom(stage, video) {
   new ResizeObserver(measure).observe(stage);
   video.addEventListener('resize', measure);
   video.addEventListener('emptied', measure);
+  tileCanvas?.addEventListener('tile-resize', measure);
   window.addEventListener('resize', measure);
   function watchDensity() {
     const query = matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)');
@@ -256,14 +273,25 @@ export function createZoom(stage, video) {
 }
 
 
-export function createDesktopView(stage, video, extent, getHostScale) {
+export function createDesktopView(stage, video, extent, getHostScale, tileCanvas = document.getElementById('tileScreen')) {
   let viewMode = 'fit';
   let viewport = { left: 0, top: 0, width: 0, height: 0 };
   let imageWidth = 0, imageHeight = 0, imageLeft = 0, imageTop = 0;
   let cachedFrame = null, cachedScrollLeft = 0, cachedScrollTop = 0;
-  let appliedW = -1, appliedH = -1, appliedL = -1, appliedT = -1;
+  let appliedEl = null, appliedW = -1, appliedH = -1, appliedL = -1, appliedT = -1;
   stage.classList.add('desktopView');
   extent.hidden = false;
+
+  function activeSurface() {
+    return tileCanvas && !tileCanvas.hidden ? tileCanvas : video;
+  }
+
+  function surfaceSize(surface) {
+    if (surface === video) {
+      return { w: video.videoWidth || 0, h: video.videoHeight || 0 };
+    }
+    return { w: surface?.width || 0, h: surface?.height || 0 };
+  }
 
   function currentDpr() {
     const raw = window.devicePixelRatio;
@@ -291,17 +319,18 @@ export function createDesktopView(stage, video, extent, getHostScale) {
     return gap > 1 ? Math.floor(gap / 2) / dpr : 0;
   }
 
-  function applyLayout(w, h, l, t) {
-    if (w === appliedW && h === appliedH && l === appliedL && t === appliedT) return;
+  function applyLayout(surface, w, h, l, t) {
+    if (surface === appliedEl && w === appliedW && h === appliedH && l === appliedL && t === appliedT) return;
+    appliedEl = surface;
     appliedW = w;
     appliedH = h;
     appliedL = l;
     appliedT = t;
     extent.style.width = w + 'px';
     extent.style.height = h + 'px';
-    video.style.width = w + 'px';
-    video.style.height = h + 'px';
-    video.style.transform = 'translate(' + l + 'px,' + t + 'px)';
+    surface.style.width = w + 'px';
+    surface.style.height = h + 'px';
+    surface.style.transform = 'translate(' + l + 'px,' + t + 'px)';
   }
 
   function measure() {
@@ -310,8 +339,8 @@ export function createDesktopView(stage, video, extent, getHostScale) {
     const offsetHeight = stage.offsetHeight;
     const clientWidth = stage.clientWidth;
     const clientHeight = stage.clientHeight;
-    const videoWidth = video.videoWidth;
-    const videoHeight = video.videoHeight;
+    const surface = activeSurface();
+    const { w: videoWidth, h: videoHeight } = surfaceSize(surface);
     const dpr = currentDpr();
     const width = Math.max(0, bounds.width - scrollbarSize(bounds.width, offsetWidth, clientWidth));
     const height = Math.max(0, bounds.height - scrollbarSize(bounds.height, offsetHeight, clientHeight));
@@ -322,7 +351,7 @@ export function createDesktopView(stage, video, extent, getHostScale) {
       imageLeft = 0;
       imageTop = 0;
       cachedFrame = null;
-      applyLayout(0, 0, 0, 0);
+      applyLayout(surface, 0, 0, 0, 0);
       return;
     }
     const scale = viewMode === 'actual'
@@ -340,12 +369,13 @@ export function createDesktopView(stage, video, extent, getHostScale) {
       width: imageWidth,
       height: imageHeight,
     };
-    applyLayout(imageWidth, imageHeight, imageLeft, imageTop);
+    applyLayout(surface, imageWidth, imageHeight, imageLeft, imageTop);
   }
 
   new ResizeObserver(measure).observe(stage);
   video.addEventListener('resize', measure);
   video.addEventListener('emptied', measure);
+  tileCanvas?.addEventListener('tile-resize', measure);
   window.addEventListener('resize', measure);
   let densityQuery = null;
   function watchDensity() {
@@ -377,6 +407,7 @@ export function createDesktopView(stage, video, extent, getHostScale) {
       return cachedFrame;
     },
     get viewMode() { return viewMode; },
+    measure,
     setViewMode(next) {
       viewMode = next;
       stage.classList.toggle('actualPixels', next === 'actual');

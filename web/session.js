@@ -3,6 +3,7 @@ import { api } from './api.js';
 import { resolveOfferMaxSize } from './display-mode.js';
 import { t } from './i18n.js';
 import { inputSender } from './input.js';
+import { createTileRenderer } from './tiles.js';
 import {
   $,
   clearCompletedUpdateVersion,
@@ -196,8 +197,42 @@ export function initSession({
   getTransfer,
 }) {
   const video = $('screen');
+  const tileCanvas = $('tileScreen');
   const stage = $('stage');
   const panel = $('panel');
+
+  function resetTileSurface() {
+    stage.classList.remove('tiles-active');
+    if (tileCanvas) {
+      tileCanvas.hidden = true;
+      tileCanvas.width = 0;
+      tileCanvas.height = 0;
+      tileCanvas.dispatchEvent(new Event('tile-resize'));
+    }
+  }
+
+  let warnedNoTileCaps = false;
+  function computeWantTiles(host) {
+    let pref = 'auto';
+    try {
+      pref = localStorage.getItem('tr.streamMode') || 'auto';
+    } catch {}
+    const canDeflate = typeof DecompressionStream === 'function';
+    const canDataChannel =
+      typeof RTCPeerConnection === 'function' &&
+      typeof RTCPeerConnection.prototype.createDataChannel === 'function';
+    const hostSupports = Boolean(host?.tileStreamSupported);
+    if (!hostSupports || pref === 'h264') return false;
+    if (!canDeflate || !canDataChannel) {
+      if (!warnedNoTileCaps && (pref === 'tiles' || host?.defaultStreamMode === 'tiles')) {
+        warnedNoTileCaps = true;
+        console.warn('TailRemote: tiles mode unavailable (missing DecompressionStream or DataChannel); falling back to h264');
+      }
+      return false;
+    }
+    if (pref === 'tiles') return true;
+    return host?.defaultStreamMode === 'tiles';
+  }
   let version = 0;
   let connectOverlayTimer;
   let autoReconnectTimer = null;
@@ -281,6 +316,8 @@ export function initSession({
   function retire(session, pageExit = false) {
     if (!session) return;
     session.stopJb?.();
+    session.tileRenderer?.destroy?.();
+    session.tileRenderer = null;
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
     if (session === current) {
@@ -303,6 +340,7 @@ export function initSession({
     retire(current);
     current = null;
     resetRemoteCursor();
+    resetTileSurface();
     video.srcObject = null;
     $('sound').disabled = true;
   };
@@ -312,6 +350,7 @@ export function initSession({
     retire(current, true);
     current = null;
     resetRemoteCursor();
+    resetTileSurface();
   };
 
   const tabId = Math.random().toString(36).slice(2);
@@ -328,23 +367,47 @@ export function initSession({
       retire(current);
       current = null;
       resetRemoteCursor();
+      resetTileSurface();
       video.srcObject = null;
       $('sound').disabled = true;
       showConnection(t('conn.activeOtherTab'), true);
     };
   }
 
+  const handleFirstVisualFrame = () => {
+    if (hostUpdating) return;
+    current?.onFirstFrame?.();
+    clearAutoReconnect(true);
+    if (completedUpdateVersion !== null) {
+      getTransfer().showToast(t('update.completedToast', { version: completedUpdateVersion }), 5000);
+      clearCompletedUpdateVersion();
+    }
+    clearTimeout(connectOverlayTimer);
+    clearSlowConnect();
+    $('connection').hidden = true;
+    refreshSound();
+    if (!panel.open) stage.focus({ preventScroll: true });
+    onFirstFrame();
+  };
+
   connect = async (switchDirection = false) => {
     suppressAutoReconnect = false;
     clearAutoReconnect(false);
     const generation = ++version;
-    const hadPicture = Boolean(video.srcObject && video.videoWidth > 0 && $('connection').hidden);
+    const hadPicture = Boolean(
+      ((video.srcObject && video.videoWidth > 0) ||
+        (tileCanvas && !tileCanvas.hidden && tileCanvas.width > 0)) &&
+        $('connection').hidden,
+    );
     clearTimeout(connectOverlayTimer);
     retire(current);
     current = null;
     lastRtcStats = null;
     resetRemoteCursor();
-    if (!hadPicture) video.srcObject = null;
+    if (!hadPicture) {
+      video.srcObject = null;
+      resetTileSurface();
+    }
     $('sound').disabled = true;
     const host = getHost();
     const display = getDisplay();
@@ -364,9 +427,12 @@ export function initSession({
     }
     try {
       if (!window.RTCPeerConnection) throw new Error(t('conn.noWebRTC'));
+      const wantTiles = computeWantTiles(host);
       const pc = new RTCPeerConnection({ iceServers: [] });
       const channel = pc.createDataChannel('input');
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
+      const tilesChannel = wantTiles ? pc.createDataChannel('tiles', { ordered: true }) : null;
+      if (tilesChannel) tilesChannel.binaryType = 'arraybuffer';
       const session = {
         pc,
         sendInput: inputSender(channel, mouseChannel),
@@ -377,6 +443,9 @@ export function initSession({
         },
         audio: prefs.audio,
         id: null,
+        streamMode: 'h264',
+        tileFramesRendered: 0,
+        tileRenderer: null,
       };
       current = session;
       startSlowConnectDiag(session);
@@ -413,11 +482,22 @@ export function initSession({
               if (msg.ok === false) getTransfer?.()?.showToast(t('sas.requiresUnlock'), 5000);
               return;
             }
+            if (msg?.type === 'stream-mode' && current === session) {
+              if (msg.mode === 'h264' && session.streamMode === 'tiles') {
+                session.streamMode = 'h264';
+                session.tileRenderer?.destroy?.();
+                session.tileRenderer = null;
+                resetTileSurface();
+                ensureVideoPlaying();
+              }
+              return;
+            }
             if (msg?.type === 'cursor-embedded' && current === session) {
               stage.classList.toggle('cursor-embedded', !!msg.embedded);
               return;
             }
             if (msg?.type === 'cursor-shape' && current === session && typeof msg.cursor === 'string') {
+              if (stage.classList.contains('cursor-embedded')) return;
               const valid = ALLOWED_CURSOR_SHAPES.has(msg.cursor);
               const nextCursor = valid ? msg.cursor : 'default';
               stage.style.cursor = valid ? msg.cursor : '';
@@ -438,7 +518,12 @@ export function initSession({
       };
       const stream = new MediaStream();
       let firstFrameReady = false;
-      const isStreamReady = () => video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
+      const isStreamReady = () => {
+        if (session.streamMode === 'tiles') {
+          return session.tileFramesRendered > 0 && Boolean(tileCanvas && tileCanvas.width > 0);
+        }
+        return video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
+      };
       const markFirstFrameReady = () => {
         if (firstFrameReady) return;
         firstFrameReady = true;
@@ -448,7 +533,11 @@ export function initSession({
         else channel.addEventListener('open', acknowledge, { once: true });
       };
       session.onFirstFrame = () => {
-        if (video.srcObject === stream && video.videoWidth > 0) markFirstFrameReady();
+        if (session.streamMode === 'tiles') {
+          if (session.tileFramesRendered > 0) markFirstFrameReady();
+        } else if (video.srcObject === stream && video.videoWidth > 0) {
+          markFirstFrameReady();
+        }
       };
       const scheduleFirstFrameWatchdog = () => {
         if (firstFrameReady || session.firstFrameTimer || current !== session ||
@@ -459,6 +548,30 @@ export function initSession({
           if (isStreamReady()) {
             markFirstFrameReady();
             ensureVideoPlaying();
+            return;
+          }
+          if (session.streamMode === 'tiles') {
+            session.sendRaw('request-keyframe');
+            const retryWaitMs = 2500 + startupRecoveryAttempts * 2000;
+            session.firstFrameTimer = setTimeout(() => {
+              session.firstFrameTimer = null;
+              if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
+              if (isStreamReady()) {
+                markFirstFrameReady();
+                return;
+              }
+              if (startupRecoveryAttempts < 2) {
+                startupRecoveryAttempts++;
+                clearAutoReconnect(false);
+                connect();
+              } else {
+                stopSession();
+                showConnection(t('conn.lost'), true, {
+                  context: 'WebRTC tile stream',
+                  error: 'No tile frames received after recovery retries',
+                });
+              }
+            }, retryWaitMs);
             return;
           }
           const diagBefore = await readInboundVideoDiag(pc);
@@ -659,6 +772,7 @@ export function initSession({
         fps: prefs.fps,
         audio: prefs.audio,
         showCursor: false,
+        streamMode: wantTiles ? 'tiles' : 'h264',
       };
       if (prefs.dataSaver) request.maxBitrateMbps = 3;
       if (prefs.codec !== 'auto') request.codec = prefs.codec;
@@ -676,6 +790,29 @@ export function initSession({
       if (generation !== version) {
         retire(session);
         return;
+      }
+      if (answer.streamMode === 'tiles' && tilesChannel && tileCanvas) {
+        session.streamMode = 'tiles';
+        stage.classList.add('tiles-active');
+        tileCanvas.hidden = false;
+        session.tileRenderer = createTileRenderer({
+          canvas: tileCanvas,
+          channel: tilesChannel,
+          onFirstFrame: () => {
+            if (current !== session) return;
+            markFirstFrameReady();
+            handleFirstVisualFrame();
+          },
+          onRequestKeyframe: () => {
+            if (current === session) session.sendRaw('request-keyframe');
+          },
+          onStats: (st) => {
+            if (current === session) session.tileFramesRendered = st.framesRendered;
+          },
+        });
+      } else {
+        session.streamMode = 'h264';
+        resetTileSurface();
       }
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (generation !== version) return;
@@ -717,21 +854,7 @@ export function initSession({
   stage.addEventListener('click', unlockAutoplayAudio, { capture: true, passive: true });
   window.addEventListener('keydown', unlockAutoplayAudio, { capture: true, passive: true });
 
-  video.onplaying = () => {
-    if (hostUpdating) return;
-    current?.onFirstFrame?.();
-    clearAutoReconnect(true);
-    if (completedUpdateVersion !== null) {
-      getTransfer().showToast(t('update.completedToast', { version: completedUpdateVersion }), 5000);
-      clearCompletedUpdateVersion();
-    }
-    clearTimeout(connectOverlayTimer);
-    clearSlowConnect();
-    $('connection').hidden = true;
-    refreshSound();
-    if (!panel.open) stage.focus({ preventScroll: true });
-    onFirstFrame();
-  };
+  video.onplaying = handleFirstVisualFrame;
 
   const recoverConnection = (event) => {
     if (document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect || !getDisplay()) return;
@@ -743,6 +866,22 @@ export function initSession({
     }
     if (state === 'connected') {
       current.armFirstFrameWatchdog?.();
+    }
+    if (state === 'connected' && current.streamMode === 'tiles') {
+      if (event?.type === 'visibilitychange') {
+        const session = current;
+        const beforeTiles = session.tileFramesRendered || 0;
+        session.sendRaw('request-keyframe');
+        clearTimeout(foregroundWatchdog);
+        foregroundWatchdog = setTimeout(() => {
+          if (current !== session || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
+          if ((session.tileFramesRendered || 0) <= beforeTiles) {
+            clearAutoReconnect(true);
+            connect();
+          }
+        }, 1200);
+      }
+      return;
     }
     if (state === 'connected' && video.srcObject) {
       const session = current;

@@ -151,8 +151,26 @@ body.view-mode {
   pointer-events: none;
   display: block;
 }
-#screen.kb-pan {
+#screen.kb-pan,
+#tileScreen.kb-pan {
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+#tileScreen {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+  backface-visibility: hidden;
+  pointer-events: none;
+  display: block;
+  image-rendering: pixelated;
+}
+#stage.tiles-active #screen {
+  opacity: 0;
+  width: 1px !important;
+  height: 1px !important;
+  pointer-events: none;
 }
 #connection {
   position: absolute;
@@ -1607,11 +1625,12 @@ dialog select:hover {
   cursor: pointer;
 }
 .rowIconBtn svg { display: block; flex: none; }
-#stage.cursor-embedded {
+#stage.cursor-embedded,
+#stage.cursor-embedded * {
   cursor: none !important;
 }
 #stage.cursor-embedded #touchCursor {
-  display: none;
+  display: none !important;
 }
 #stage.cursor-baked:not(.drag-active),
 #stage.cursor-baked:not(.drag-active) * {

@@ -44,7 +44,7 @@
       "name": "linux-host (Headless Xvfb)",
       "role": "Linux Self-Hosted",
       "listen_port": 7445,
-      "upstream_host": "127.0.0.1",
+      "upstream_host": "10.144.144.10",
       "upstream_port": 7444,
       "inject_helper": true
     }

@@ -10,10 +10,12 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=tailremote
-# Remote audio reads /dev/snd; keep device access (no PrivateDevices=yes).
-SupplementaryGroups=audio
+# Remote audio reads /dev/snd; video/render enable hardware codec access.
+SupplementaryGroups=audio video render
 StateDirectory=tailremote
+StateDirectoryMode=0700
 RuntimeDirectory=tailremote
+RuntimeDirectoryMode=0700
 Environment=HOME=/var/lib/tailremote
 WorkingDirectory=/var/lib/tailremote
 # Bind strictly to this machine's EasyTier IP; allow the EasyTier CIDR only.

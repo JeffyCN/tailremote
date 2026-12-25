@@ -9,6 +9,10 @@ StartLimitBurst=5
 Type=simple
 User=tailremote-gateway
 Group=tailremote-gateway
+StateDirectory=tailremote-gateway
+StateDirectoryMode=0700
+RuntimeDirectory=tailremote-gateway
+RuntimeDirectoryMode=0700
 WorkingDirectory=/opt/tailremote/deploy/proxy
 # Secrets and TLS material are handed to the service by systemd as
 # credentials: they live root-only in /etc/tailremote and appear for the

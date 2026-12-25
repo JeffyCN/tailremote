@@ -1758,7 +1758,13 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
     const char *default_stream_mode = (app->default_stream_cfg == TR_STREAM_CFG_TILES) ? "tiles" : "h264";
     int active_mode_val = __atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE);
     const char *active_stream_mode = (have_offer_snap && active_mode_val == TR_MEDIA_OUT_TILES) ? "tiles" : "h264";
-    const char *enc_name = (have_offer_snap && active_mode_val == TR_MEDIA_OUT_TILES) ? "tiles" : "x264";
+    const char *enc_name = (have_offer_snap && active_mode_val == TR_MEDIA_OUT_TILES)
+        ? "tiles"
+        : (app->media ? tr_media_active_encoder_name(app->media) : "x264");
+    tr_media_encoder_stats enc_stats;
+    memset(&enc_stats, 0, sizeof(enc_stats));
+    if (app->media) tr_media_get_encoder_stats(app->media, &enc_stats);
+    int vaapi_avail = tr_media_vaapi_available();
     uint64_t tile_frames_sent = __atomic_load_n(&app->tiles_frames_sent, __ATOMIC_RELAXED);
     uint64_t tile_pkts_sent = __atomic_load_n(&app->tiles_packets_sent, __ATOMIC_RELAXED);
     uint64_t tile_bytes_sent = __atomic_load_n(&app->tiles_bytes_sent, __ATOMIC_RELAXED);
@@ -1869,7 +1875,11 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         "\"tileAckedSeq\":%u,"
         "\"tileFallbackCount\":%llu,"
         "\"tileBackpressureActive\":%s,"
-        "\"tileUnackedFrames\":%u"
+        "\"tileUnackedFrames\":%u,"
+        "\"encoder\":\"%s\","
+        "\"vaapiAvailable\":%s,"
+        "\"vaapiFallbacks\":%llu,"
+        "\"encoderErrors\":%llu"
         "}",
         esc_host,
         sw, sh, sw, sh,
@@ -1922,7 +1932,11 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         (unsigned)tile_acked_seq,
         (unsigned long long)tile_fallback_cnt,
         tile_bp_active ? "true" : "false",
-        (unsigned)tile_unacked
+        (unsigned)tile_unacked,
+        enc_name,
+        vaapi_avail ? "true" : "false",
+        (unsigned long long)enc_stats.vaapi_fallbacks,
+        (unsigned long long)enc_stats.encoder_errors
     );
 }
 

@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "tr_tile.h"
+#include "tr_media_vaapi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +51,9 @@ typedef struct {
     size_t pps_len;
     int width;
     int height;
+    /* Monotonic timestamps (CLOCK_MONOTONIC us) for capture->encode->send telemetry */
+    uint64_t capture_ts_us;
+    uint64_t encode_done_ts_us;
 } tr_media_frame;
 
 typedef void (*tr_media_frame_cb)(void *user, const tr_media_frame *frame);
@@ -118,7 +122,21 @@ typedef struct {
     tr_media_tile_pkt_cb on_tile_packet;
     tr_media_can_send_tiles_cb can_send_tiles;
     tr_media_cursor_shape_cb on_cursor_shape;
+    /* Hardware H.264 encoder selection (0 = AUTO / TR_MEDIA_ENCODER env) */
+    tr_media_encoder_pref_t encoder_pref;
+    int encoder_pref_set;       /* 1 = honor encoder_pref over TR_MEDIA_ENCODER env */
+    int vaapi_timeout_ms;       /* 0 => default bounded GPU-hang timeout */
 } tr_media_config;
+
+typedef struct {
+    const char *active_encoder; /* immutable static string: "vaapi", "x264", "tiles" */
+    int encoder_fatal;          /* 1 if strict VAAPI failed fatally in current session */
+    uint64_t vaapi_fallbacks;   /* runtime hot-fallbacks from VAAPI to x264 */
+    uint64_t encoder_errors;    /* total encoder / BRC / health errors */
+    uint64_t dropped_frames;    /* frames skipped during resize coalesce / fatal state */
+    uint64_t last_cap_to_enc_us;/* last capture-to-encode latency in microseconds */
+    char last_error[128];       /* last encoder error message, or "" */
+} tr_media_encoder_stats;
 
 tr_media *tr_media_create(const tr_media_config *cfg);
 int tr_media_start(tr_media *m); /* 0 ok */
@@ -165,6 +183,9 @@ void tr_media_install_xerror_handler(void);
 int tr_media_get_geometry(tr_media *m, int *w, int *h, int *dpi);
 uint64_t tr_media_frames_captured(tr_media *m);
 uint64_t tr_media_frames_encoded(tr_media *m);
+/* Lock-free active encoder name ("vaapi", "x264", or "tiles") & stats snapshot. */
+const char *tr_media_active_encoder_name(const tr_media *m);
+int tr_media_get_encoder_stats(const tr_media *m, tr_media_encoder_stats *out);
 
 /* Stride-aware BGRA -> I420 converter exposed for deterministic bit-exact tests. */
 void tr_media_bgra_to_i420_strided(const uint8_t *bgra, int w, int h, int bgra_stride,

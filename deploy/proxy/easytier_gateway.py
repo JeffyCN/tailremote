@@ -419,9 +419,9 @@ _WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$", re.I
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff._()+\- ]{1,128}$")
 _IO_CHUNK = 256 * 1024
 
+_SFTP_CTL_DIR = ""
 _SFTP_CTL_OPTS = [
     "-o", "ControlMaster=auto",
-    "-o", "ControlPath=/tmp/tr-ssh-%C",
     "-o", "ControlPersist=180",
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=3",
@@ -507,10 +507,32 @@ class FilesBackendError(Exception):
 
 
 def configure_files(spool_root: str, ssh_config: str, max_bytes: int):
-    global SPOOL_ROOT, FILES_SSH_CONFIG, FILES_MAX_BYTES
+    global SPOOL_ROOT, FILES_SSH_CONFIG, FILES_MAX_BYTES, _SFTP_CTL_DIR
     SPOOL_ROOT = spool_root
     FILES_SSH_CONFIG = ssh_config
     FILES_MAX_BYTES = max_bytes
+    rt_dir = (os.environ.get("RUNTIME_DIRECTORY") or "").split(":")[0].strip()
+    ctl_base = rt_dir if rt_dir else os.path.join(os.path.dirname(spool_root.rstrip("/")) or ".", "ssh-ctl")
+    _SFTP_CTL_DIR = ctl_base
+
+
+def _sftp_control_path() -> str:
+    base = _SFTP_CTL_DIR
+    if not base:
+        rt_dir = (os.environ.get("RUNTIME_DIRECTORY") or "").split(":")[0].strip()
+        base = rt_dir if rt_dir else os.path.join(os.path.dirname(SPOOL_ROOT.rstrip("/")) or ".", "ssh-ctl")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return os.path.join(base, "tr-ssh-%C")
+
+
+def _assert_safe_sftp_path(path: str) -> str:
+    if any(ch in path for ch in ("\r", "\n", "\x00", '"', "\\")):
+        raise ValueError("invalid characters in remote path")
+    return path
 
 
 def _files_sem(target: str) -> asyncio.Semaphore:
@@ -765,7 +787,7 @@ _WIN_PROTECTED_ROOT_FILES = frozenset({
 })
 
 
-def _normalize_guard_path(raw_path: str) -> str:
+def _normalize_guard_path(raw_path: str, home: str = "") -> str:
     text = str(raw_path or "").strip()
     if not text:
         return ""
@@ -776,12 +798,21 @@ def _normalize_guard_path(raw_path: str) -> str:
         sub = re.sub(r"^/+", "/", posixpath.normpath("/" + (m_win.group(2) or "")))
         return f"/{drive}:" if sub == "/" else f"/{drive}:{sub}"
     if not p.startswith("/"):
-        return ""
+        if home:
+            h = re.sub(r"/+", "/", str(home).replace("\\", "/")).rstrip("/") or "/"
+            p = f"{h}/{p}" if h != "/" else f"/{p}"
+            m_win_h = re.match(r"^/?([A-Za-z]):(/.*)?$", p)
+            if m_win_h:
+                drive = m_win_h.group(1).upper()
+                sub = re.sub(r"^/+", "/", posixpath.normpath("/" + (m_win_h.group(2) or "")))
+                return f"/{drive}:" if sub == "/" else f"/{drive}:{sub}"
+        else:
+            return ""
     return re.sub(r"^/+", "/", posixpath.normpath(p))
 
 
-def _files_protected_violation(raw_path: str) -> Optional[str]:
-    norm = _normalize_guard_path(raw_path)
+def _files_protected_violation(raw_path: str, home: str = "") -> Optional[str]:
+    norm = _normalize_guard_path(raw_path, home=home)
     if not norm:
         return None
     m_win = re.match(r"^/([A-Z]):(?:/(.*))?$", norm)
@@ -866,6 +897,7 @@ async def _run_sftp(alias: str, batch: bytes, use_mux: bool = True) -> Tuple[int
     cmd = ["sftp", "-F", FILES_SSH_CONFIG, "-b", "-", "-o", "BatchMode=yes"]
     if use_mux:
         cmd.extend(_SFTP_CTL_OPTS)
+        cmd.extend(["-o", f"ControlPath={_sftp_control_path()}"])
     else:
         cmd.extend(["-o", "ControlMaster=no", "-o", "ConnectTimeout=8"])
     cmd.append(alias)
@@ -1770,20 +1802,20 @@ async def _push_spool_to_fullpath(backend, tmp_path: str, dest_full_path: str,
         return
 
     home, _ = await _get_sftp_home(arg)
-    rdest = normalize_sftp_path(dest_full_path, home)
-    if _is_protected_root(rdest):
-        raise ValueError("invalid destination file path")
+    rdest = _assert_safe_sftp_path(normalize_sftp_path(dest_full_path, home))
+    if _is_protected_root(rdest) or _files_protected_violation(rdest, home=home):
+        raise PermissionError(f"protected path: {rdest}")
     rdir = posixpath.dirname(rdest.rstrip("/")) or "/"
     if re.fullmatch(r"/[A-Za-z]:", rdir):
         rdir += "/"
-    rpart = (rdir.rstrip("/") + f"/.{token}.part") if rdir != "/" else f"/.{token}.part"
+    rpart = _assert_safe_sftp_path((rdir.rstrip("/") + f"/.{token}.part") if rdir != "/" else f"/.{token}.part")
     mkdirs = ""
     if ensure_parents:
-        base_p = normalize_sftp_path(ensure_parents, home).rstrip("/")
+        base_p = _assert_safe_sftp_path(normalize_sftp_path(ensure_parents, home).rstrip("/"))
         rel_rem = rdir[len(base_p):].strip("/") if rdir.startswith(base_p) else ""
         acc = base_p
         for seg in [s for s in rel_rem.split("/") if s]:
-            acc = f"{acc}/{seg}" if acc != "/" else f"/{seg}"
+            acc = _assert_safe_sftp_path(f"{acc}/{seg}" if acc != "/" else f"/{seg}")
             mkdirs += f'-mkdir "{acc}"\n'
 
     try:
@@ -1894,11 +1926,17 @@ async def files_upload_path(target: str, backend, base_dir_path: str,
         dest_full = (base_v.rstrip("/") + "/" + clean_rel) if base_v != "/" else ("/" + clean_rel)
         # Pre-validate before streaming body
         _join_local_vpath(arg, dest_full)
+        if _files_protected_violation(dest_full):
+            return _files_forbidden_resp(dest_full)
         ensure_base = base_v
     else:
         home, _ = await _get_sftp_home(arg)
         base_norm = normalize_sftp_path(base_dir_path, home)
-        dest_full = (base_norm.rstrip("/") + "/" + clean_rel) if base_norm != "/" else ("/" + clean_rel)
+        dest_full = _assert_safe_sftp_path(
+            (base_norm.rstrip("/") + "/" + clean_rel) if base_norm != "/" else ("/" + clean_rel)
+        )
+        if _files_protected_violation(dest_full, home=home):
+            return _files_forbidden_resp(dest_full)
         ensure_base = base_norm
 
     spool_dir = os.path.join(SPOOL_ROOT, target)
@@ -1979,6 +2017,8 @@ async def files_upload_path(target: str, backend, base_dir_path: str,
         await _push_spool_to_fullpath(backend, tmp, dest_full, token, ensure_parents=ensure_base)
         _invalidate_ls_cache(target)
         return {"ok": True, "path": dest_full, "name": posixpath.basename(dest_full), "size": written}
+    except PermissionError:
+        return _files_forbidden_resp(dest_full)
     except (FilesBackendError, OSError, ValueError) as exc:
         return {"http": "502 Bad Gateway",
                 "error": _scrub(str(exc), arg if kind == "local" else None)[:300]}
@@ -2101,13 +2141,17 @@ async def files_write_text(target: str, backend, full_path: str, content: str,
         fs_dest, dest_norm = _join_local_vpath(arg, full_path)
         if dest_norm == "/":
             raise ValueError("invalid file path")
+        if _files_protected_violation(dest_norm):
+            return _files_forbidden_resp(dest_norm)
         if create_only and os.path.exists(fs_dest):
             return {"http": "409 Conflict", "error": "file already exists"}
     else:
         home, _ = await _get_sftp_home(arg)
-        dest_norm = normalize_sftp_path(full_path, home)
+        dest_norm = _assert_safe_sftp_path(normalize_sftp_path(full_path, home))
         if _is_protected_root(dest_norm):
             raise ValueError("invalid file path")
+        if _files_protected_violation(dest_norm, home=home):
+            return _files_forbidden_resp(dest_norm)
         if create_only:
             pdir = _parent_of_path(dest_norm) or "/"
             bname = posixpath.basename(dest_norm.rstrip("/"))
@@ -2124,6 +2168,8 @@ async def files_write_text(target: str, backend, full_path: str, content: str,
         await _push_spool_to_fullpath(backend, tmp, dest_norm, token)
         _invalidate_ls_cache(target)
         return {"ok": True, "path": dest_norm, "size": len(raw)}
+    except PermissionError:
+        return _files_forbidden_resp(dest_norm)
     finally:
         try:
             os.remove(tmp)
@@ -2145,6 +2191,8 @@ async def files_chmod_paths(target: str, backend, paths: List[str], mode_str: st
         updated = 0
         for p_raw in paths[:100]:
             fs_p, v_p = _join_local_vpath(arg, str(p_raw))
+            if _files_protected_violation(v_p):
+                return _files_forbidden_resp(v_p)
             if v_p == "/" or os.path.islink(fs_p) or not os.path.exists(fs_p):
                 continue
             os.chmod(fs_p, mode_int)
@@ -2156,9 +2204,9 @@ async def files_chmod_paths(target: str, backend, paths: List[str], mode_str: st
         return {"http": "409 Conflict", "error": "chmod unsupported on Windows"}
     cmds = []
     for p_raw in paths[:100]:
-        rp = normalize_sftp_path(str(p_raw), home)
-        if _is_protected_root(rp):
-            continue
+        rp = _assert_safe_sftp_path(normalize_sftp_path(str(p_raw), home))
+        if _is_protected_root(rp) or _files_protected_violation(rp, home=home):
+            return _files_forbidden_resp(rp)
         cmds.append(f'chmod {sftp_mode} "{rp}"\n')
     if cmds:
         await _sftp_batch(arg, "".join(cmds).encode("utf-8"))
@@ -2172,12 +2220,16 @@ async def files_mkdir_path(target: str, backend, parent_path: str, name: str) ->
     if kind == "local":
         _, parent_v = _join_local_vpath(arg, parent_path)
         full_v = _join_browse_path(parent_v, clean_name)
+        if _files_protected_violation(full_v):
+            return _files_forbidden_resp(full_v)
         fs_p, _ = _join_local_vpath(arg, full_v)
         os.makedirs(fs_p, exist_ok=True)
         return {"ok": True, "name": clean_name, "path": full_v}
     home, _ = await _get_sftp_home(arg)
     parent_norm = normalize_sftp_path(parent_path, home)
-    full_r = _join_browse_path(parent_norm, clean_name)
+    full_r = _assert_safe_sftp_path(_join_browse_path(parent_norm, clean_name))
+    if _files_protected_violation(full_r, home=home):
+        return _files_forbidden_resp(full_r)
     await _sftp_batch(arg, (f'mkdir "{full_r}"\n').encode("utf-8"))
     return {"ok": True, "name": clean_name, "path": full_r}
 
@@ -2351,20 +2403,27 @@ async def files_paste(src_target: str, src_backend, src_paths: List[str],
     if not src_paths:
         return {"ok": True, "pasted": 0, "skipped": 0}
 
+    d_kind, d_arg = dest_backend
+    d_home = ""
+    if d_kind == "sftp":
+        d_home, _ = await _get_sftp_home(d_arg)
+        dest_guard_norm = normalize_sftp_path(dest_dir_raw, d_home)
+    else:
+        _, dest_guard_norm = _join_local_vpath(d_arg, dest_dir_raw)
+
     if op == "cut":
         for raw_sp in src_paths[:100]:
             if _files_protected_violation(str(raw_sp)):
                 return _files_forbidden_resp(str(raw_sp))
-    dest_guard_norm = _normalize_guard_path(dest_dir_raw)
     if (dest_guard_norm and dest_guard_norm != "/"
             and not re.fullmatch(r"/[A-Z]:", dest_guard_norm)
-            and _files_protected_violation(dest_dir_raw)):
-        return _files_forbidden_resp(dest_dir_raw)
+            and _files_protected_violation(dest_guard_norm, home=d_home)):
+        return _files_forbidden_resp(dest_guard_norm)
     for raw_sp in src_paths[:100]:
         raw_bn = posixpath.basename(str(raw_sp).replace("\\", "/").rstrip("/"))
         if raw_bn and dest_guard_norm:
             cand_dest = f"{dest_guard_norm.rstrip('/')}/{raw_bn}" if dest_guard_norm != "/" else f"/{raw_bn}"
-            if _files_protected_violation(cand_dest):
+            if _files_protected_violation(cand_dest, home=d_home):
                 return _files_forbidden_resp(cand_dest)
 
     dest_ls = await files_browse_ls(dest_target, dest_backend, dest_dir_raw, fresh=True)

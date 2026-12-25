@@ -111,6 +111,7 @@ struct app_s {
 
     pid_t xvfb_pid;
     int xvfb_started_by_us;
+    char xauth_path[600];
 
     char session_cmd[512];
     pid_t session_pid;
@@ -203,9 +204,17 @@ static void gen_token(char *out, size_t cap) {
     out[o] = '\0';
 }
 
-static size_t collect_host_ips(const char **out, char buf[][64], size_t max_out) {
+static size_t collect_host_ips(const app_t *app, const char **out, char buf[][64], size_t max_out) {
     size_t n = 0;
-    /* always include loopback first */
+    if (app && app->bind_addr[0] && strcmp(app->bind_addr, "0.0.0.0") != 0) {
+        if (n < max_out) {
+            snprintf(buf[n], sizeof(buf[n]), "%s", app->bind_addr);
+            out[n] = buf[n];
+            n++;
+        }
+        return n;
+    }
+    /* wildcard bind: include loopback first, then non-loopback IPv4 interfaces */
     if (n < max_out) { strncpy(buf[n], "127.0.0.1", 63); buf[n][63] = '\0'; out[n] = buf[n]; n++; }
 
     struct ifaddrs *ifas = NULL;
@@ -230,10 +239,11 @@ static size_t collect_host_ips(const char **out, char buf[][64], size_t max_out)
 
 static int write_state_file(const app_t *app, pid_t pid) {
     if (!app->state_path[0]) return -1;
-    char tmp[600];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", app->state_path);
-    int tfd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    char tmp[620];
+    snprintf(tmp, sizeof(tmp), "%.590s.tmp.XXXXXX", app->state_path);
+    int tfd = mkostemp(tmp, O_CLOEXEC);
     if (tfd < 0) return -1;
+    (void)fchmod(tfd, 0600);
     FILE *f = fdopen(tfd, "w");
     if (!f) { close(tfd); unlink(tmp); return -1; }
     fprintf(f,
@@ -244,10 +254,11 @@ static int write_state_file(const app_t *app, pid_t pid) {
             "  \"display\": \"%s\",\n"
             "  \"web_root\": \"%s\",\n"
             "  \"bind\": \"%s\",\n"
+            "  \"xauthority\": \"%s\",\n"
             "  \"version\": \"%s\"\n"
             "}\n",
             (int)pid, (unsigned)app->port, app->token, app->display_name,
-            app->web_root, app->bind_addr, TR_HOST_VERSION);
+            app->web_root, app->bind_addr, app->xauth_path, TR_HOST_VERSION);
     fclose(f);
     if (rename(tmp, app->state_path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -307,24 +318,125 @@ static int xvfb_wait_ready(const char *display_name, int timeout_ms) {
     return -1;
 }
 
-static pid_t xvfb_start(const char *display_name, int width, int height, int *started_by_us) {
+static void xauth_put_be16(uint8_t **p, uint16_t v) {
+    (*p)[0] = (uint8_t)((v >> 8) & 0xFFu);
+    (*p)[1] = (uint8_t)(v & 0xFFu);
+    *p += 2;
+}
+
+static void xauth_put_str(uint8_t **p, const void *s, size_t n) {
+    xauth_put_be16(p, (uint16_t)n);
+    if (n > 0) {
+        memcpy(*p, s, n);
+        *p += n;
+    }
+}
+
+static int create_xvfb_xauth(app_t *app) {
+    if (!app) return -1;
+    app->xauth_path[0] = '\0';
+    uint8_t cookie[16];
+    int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) return -1;
+    ssize_t rn = read(rfd, cookie, sizeof(cookie));
+    close(rfd);
+    if (rn != (ssize_t)sizeof(cookie)) return -1;
+
+    char dir[512] = {0};
+    const char *env = getenv("RUNTIME_DIRECTORY");
+    if (!env || !env[0]) env = getenv("XDG_RUNTIME_DIR");
+    if (!env || !env[0]) env = getenv("STATE_DIRECTORY");
+    if (env && env[0]) {
+        snprintf(dir, sizeof(dir), "%s", env);
+        char *colon = strchr(dir, ':');
+        if (colon) *colon = '\0';
+    } else if (app->state_path[0]) {
+        snprintf(dir, sizeof(dir), "%s", app->state_path);
+        char *sl = strrchr(dir, '/');
+        if (sl) *sl = '\0';
+        else snprintf(dir, sizeof(dir), "/tmp");
+    } else {
+        snprintf(dir, sizeof(dir), "/tmp");
+    }
+
+    char tmpl[600];
+    snprintf(tmpl, sizeof(tmpl), "%.540s/trlinux-xauth-XXXXXX", dir);
+    int fd = mkostemp(tmpl, O_CLOEXEC);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0600);
+
+    const char *num = app->display_name;
+    if (num[0] == ':') num++;
+    char disp_num[32];
+    size_t dn = 0;
+    while (num[dn] && num[dn] != '.' && dn + 1 < sizeof(disp_num)) {
+        disp_num[dn] = num[dn];
+        dn++;
+    }
+    disp_num[dn] = '\0';
+
+    char host[128] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0 || !host[0]) {
+        snprintf(host, sizeof(host), "localhost");
+    }
+    const char *proto = "MIT-MAGIC-COOKIE-1";
+    size_t proto_len = strlen(proto);
+
+    uint8_t buf[512];
+    uint8_t *p = buf;
+    /* FamilyWild (65535) matches local unix socket connections regardless of hostname */
+    xauth_put_be16(&p, 65535u);
+    xauth_put_str(&p, "", 0);
+    xauth_put_str(&p, disp_num, dn);
+    xauth_put_str(&p, proto, proto_len);
+    xauth_put_str(&p, cookie, sizeof(cookie));
+    /* FamilyLocal (256) with local hostname for Xlib clients checking hostname match */
+    xauth_put_be16(&p, 256u);
+    xauth_put_str(&p, host, strlen(host));
+    xauth_put_str(&p, disp_num, dn);
+    xauth_put_str(&p, proto, proto_len);
+    xauth_put_str(&p, cookie, sizeof(cookie));
+
+    size_t total = (size_t)(p - buf);
+    ssize_t wn = write(fd, buf, total);
+    close(fd);
+    if (wn != (ssize_t)total) {
+        unlink(tmpl);
+        return -1;
+    }
+    snprintf(app->xauth_path, sizeof(app->xauth_path), "%s", tmpl);
+    return 0;
+}
+
+static pid_t xvfb_start(app_t *app, int width, int height, int *started_by_us) {
+    const char *display_name = app->display_name;
     if (started_by_us) *started_by_us = 0;
     /* if already there, don't kill someone else's */
     if (xvfb_wait_ready(display_name, 0) == 0) {
         app_log("X display %s already present, reusing", display_name);
         return -1;
     }
+    if (create_xvfb_xauth(app) != 0) {
+        app_log("ERROR: failed to create Xauthority cookie for %s", display_name);
+        return -1;
+    }
+    setenv("XAUTHORITY", app->xauth_path, 1);
     char screen[64];
     snprintf(screen, sizeof(screen), "%dx%dx24", width, height);
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        unlink(app->xauth_path);
+        app->xauth_path[0] = '\0';
+        return -1;
+    }
     if (pid == 0) {
         /* child */
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); if (devnull>2) close(devnull); }
         /* detach a bit */
         setsid();
-        execlp("Xvfb", "Xvfb", display_name, "-screen", "0", screen, "-nolisten", "tcp", "-ac", (char *)NULL);
+        execlp("Xvfb", "Xvfb", display_name, "-screen", "0", screen,
+               "-nolisten", "tcp", "-auth", app->xauth_path, (char *)NULL);
         _exit(127);
     }
     /* parent: wait for readiness */
@@ -332,24 +444,35 @@ static pid_t xvfb_start(const char *display_name, int width, int height, int *st
         app_log("Xvfb %s not ready after 3s (pid %d)", display_name, (int)pid);
         /* still return pid; maybe it becomes ready */
     } else {
-        app_log("Xvfb started on %s (pid %d)", display_name, (int)pid);
+        app_log("Xvfb started on %s (pid %d, xauth protected)", display_name, (int)pid);
     }
     if (started_by_us) *started_by_us = 1;
     return pid;
 }
 
-static void xvfb_stop(pid_t pid, int started_by_us) {
-    if (!started_by_us || pid <= 0) return;
-    kill(pid, SIGTERM);
-    /* reap */
-    for (int i = 0; i < 20; i++) {
-        int st = 0;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) return;
-        usleep(50000);
+static void xvfb_stop(app_t *app) {
+    if (!app) return;
+    if (app->xvfb_started_by_us && app->xvfb_pid > 0) {
+        kill(app->xvfb_pid, SIGTERM);
+        /* reap */
+        int reaped = 0;
+        for (int i = 0; i < 20; i++) {
+            int st = 0;
+            pid_t r = waitpid(app->xvfb_pid, &st, WNOHANG);
+            if (r == app->xvfb_pid) { reaped = 1; break; }
+            usleep(50000);
+        }
+        if (!reaped) {
+            kill(app->xvfb_pid, SIGKILL);
+            waitpid(app->xvfb_pid, NULL, WNOHANG);
+        }
+        app->xvfb_pid = 0;
+        app->xvfb_started_by_us = 0;
     }
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, WNOHANG);
+    if (app->xauth_path[0]) {
+        unlink(app->xauth_path);
+        app->xauth_path[0] = '\0';
+    }
 }
 
 /* T8: optional desktop session script (window manager / terminal / etc). */
@@ -963,6 +1086,8 @@ static tailrtc_t *create_rtc_instance(app_t *app, uint64_t gen, rtc_cb_ctx_t **o
     rcfg.max_bitrate_bps = 4000000;
     rcfg.min_bitrate_bps = 300000;
     rcfg.tailscale_only = 0;
+    rcfg.bind_addr = (app->bind_addr[0] && strcmp(app->bind_addr, "0.0.0.0") != 0) ? app->bind_addr : NULL;
+    rcfg.allow_cidrs = app->allow_cidrs[0] ? app->allow_cidrs : NULL;
     tailrtc_t *rtc = tailrtc_create(&rcfg);
     if (!rtc) {
         rtc_cb_leave(ctx);
@@ -1090,7 +1215,7 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
     uint64_t bin = __atomic_load_n(&app->bytes_in, __ATOMIC_RELAXED);
 
     const char *ips[16]; char ipbuf[16][64];
-    size_t nip = collect_host_ips(ips, ipbuf, 16);
+    size_t nip = collect_host_ips(app, ips, ipbuf, 16);
     char ipjson[512]; size_t off = 0;
     ipjson[0] = '\0';
     for (size_t i = 0; i < nip && off + 80 < sizeof(ipjson); i++) {
@@ -1345,7 +1470,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 snprintf(body_buf, body_buf_cap, "{\"ok\":true,\"applied\":true}");
                 resp->status = 200; resp->content_type = "application/json; charset=utf-8"; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
-            const char *ips[32]; char ipbuf2[32][64]; size_t nip2 = collect_host_ips(ips, ipbuf2, 32);
+            const char *ips[32]; char ipbuf2[32][64]; size_t nip2 = collect_host_ips(app, ips, ipbuf2, 32);
             char answer[65536]; memset(answer,0,sizeof(answer));
 
             int has_rtc = 0;
@@ -1642,7 +1767,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         }
 
         const char *ips[32]; char ipbuf3[32][64];
-        size_t nip = collect_host_ips(ips, ipbuf3, 32);
+        size_t nip = collect_host_ips(app, ips, ipbuf3, 32);
         char answer[65536];
         memset(answer, 0, sizeof(answer));
         char session_id_resp[64] = {0};
@@ -2207,7 +2332,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     /* Start Xvfb */
     settings_load();
     app_log("display size %dx%d (settings %s)", g_width, g_height, display_settings_path());
-    app->xvfb_pid = xvfb_start(app->display_name, g_width, g_height, &app->xvfb_started_by_us);
+    app->xvfb_pid = xvfb_start(app, g_width, g_height, &app->xvfb_started_by_us);
     /* The viewer draws its own cursor; hide the X pointer so the captured
      * desktop does not show a second one. Only on a display we own. */
     if (app->xvfb_started_by_us) x11_hide_pointer(app->display_name);
@@ -2218,7 +2343,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     app->rtc = create_rtc_instance(app, 1, &app->rtc_ctx);
     if (!app->rtc) {
         fprintf(stderr, "tailrtc_create failed\n");
-        xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
+        xvfb_stop(app);
         return 2;
     }
 
@@ -2280,7 +2405,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
         session_stop(app->session_pid); app->session_pid = 0;
-        xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
+        xvfb_stop(app);
         return 3;
     }
 
@@ -2312,7 +2437,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
         session_stop(app->session_pid); app->session_pid = 0;
-        xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
+        xvfb_stop(app);
         return 4;
     }
     app->port = tr_httpd_port(app->httpd);
@@ -2333,7 +2458,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
         session_stop(app->session_pid); app->session_pid = 0;
-        xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
+        xvfb_stop(app);
         return 5;
     }
 
@@ -2410,7 +2535,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     if (app->input) { tr_input_close(app->input); app->input = NULL; }
     tr_clipboard_stop();
     session_stop(app->session_pid); app->session_pid = 0;
-    xvfb_stop(app->xvfb_pid, app->xvfb_started_by_us);
+    xvfb_stop(app);
     remove_state_file(app->state_path);
     app_log("stopped cleanly");
     return 0;
@@ -2550,7 +2675,7 @@ static int do_start(int argc, char **argv) {
         /* redirect stdio to log */
         char logpath[1200];
         snprintf(logpath, sizeof(logpath), "%.1190s.log", app->state_path);
-        int lfd = open(logpath, O_CREAT|O_WRONLY|O_APPEND, 0600);
+        int lfd = open(logpath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (lfd >= 0) {
             dup2(lfd, STDOUT_FILENO);
             dup2(lfd, STDERR_FILENO);

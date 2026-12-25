@@ -158,6 +158,12 @@ async def run():
     ok = start_json.get("ok") is True and start_json.get("running") is True
     if not step("host start", ok, f"pid={start_json.get('pid')} port={start_json.get('port')}"):
         return 1
+    try:
+        xauth = json.load(open(STATE)).get("xauthority", "")
+        if xauth:
+            os.environ["XAUTHORITY"] = xauth
+    except Exception:
+        pass
 
     # wait for status
     status = None

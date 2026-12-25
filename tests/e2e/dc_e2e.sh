@@ -95,6 +95,8 @@ step_begin
 HOST_STARTED=1
 cat "$WORK/host-start.json"
 grep -q '"ok":true' "$WORK/host-start.json" || step_fail "trlinux start"
+XAUTH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("xauthority",""))' "$STATE" 2>/dev/null || true)
+[ -n "$XAUTH" ] && export XAUTHORITY="$XAUTH"
 step_pass "host started"
 
 step_begin

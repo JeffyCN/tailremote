@@ -118,6 +118,8 @@ if ! echo "${START_JSON}" | grep -q '"ok":true'; then
   echo "IME-E2E: 0/${total}"
   exit 1
 fi
+XAUTH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("xauthority",""))' "${STATE}" 2>/dev/null || true)
+[ -n "${XAUTH}" ] && export XAUTHORITY="${XAUTH}"
 STATUS=$(curl -sS --max-time 5 -H "X-Auth-Token: ${TOKEN}" "http://127.0.0.1:${PORT}/status" || true)
 echo "STATUS_OK=$(echo "${STATUS}" | grep -c '"running":true' || true)"
 

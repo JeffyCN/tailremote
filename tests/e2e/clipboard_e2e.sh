@@ -82,6 +82,8 @@ if ! echo "${START_JSON}" | grep -q '"ok":true'; then
   tail -20 "${HOST_LOG}"
   echo "host start failed"; echo "CLIP-E2E: 0/${total}"; exit 1
 fi
+XAUTH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("xauthority",""))' "${STATE}" 2>/dev/null || true)
+[ -n "${XAUTH}" ] && export XAUTHORITY="${XAUTH}"
 
 STATUS=""
 for i in $(seq 1 50); do

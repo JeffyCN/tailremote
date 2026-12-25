@@ -502,13 +502,10 @@ int tr_clipboard_start(const char *display_name) {
         return 0;
     }
     if (g_clip.ack_pipe[0] < 0) {
-        if (pipe(g_clip.ack_pipe) != 0) {
+        if (pipe2(g_clip.ack_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
             pthread_mutex_unlock(&g_clip.mu);
             return -1;
         }
-        /* the worker polls this pipe; a read must never block on it */
-        int fl = fcntl(g_clip.ack_pipe[0], F_GETFL, 0);
-        if (fl >= 0) fcntl(g_clip.ack_pipe[0], F_SETFL, fl | O_NONBLOCK);
     }
     snprintf(g_clip.display, sizeof(g_clip.display), "%s",
              display_name ? display_name : "");

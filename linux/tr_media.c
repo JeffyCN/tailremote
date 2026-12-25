@@ -1988,7 +1988,7 @@ static __attribute__((unused)) int tr_uinput_setup_abs(int fd, int code, int min
 }
 
 tr_input *tr_input_open_uinput(const char *name) {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
 
     /* enable keys/buttons/rel/abs */

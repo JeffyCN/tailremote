@@ -255,12 +255,9 @@
     });
   }
 
-  // The remote desktop has its own smaller pointer.  Hide the local client
-  // cursor over the remote surface without changing any rendered remote
-  // cursor.  This applies on every host platform, including Linux.
-  const st = document.createElement('style');
-  st.textContent = '#stage, #stage * { cursor: none !important; }';
-  document.head.appendChild(st);
+  // Remote cursor visibility is controlled by the host via cursor-embedded
+  // DataChannel messages (#stage.cursor-embedded in style.css), so do not
+  // unconditionally hide the local cursor when Xvfb hides its own pointer.
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountUI);

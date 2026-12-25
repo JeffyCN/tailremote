@@ -189,16 +189,24 @@ static int keycode_for_keysym(x11_text *x, KeySym ks, int *need_shift) {
     KeyCode kc = XKeysymToKeycode(x->dpy, ks);
     if (kc == 0) return 0;
     if (is_modifier_keysym(ks)) return (int)kc; /* modifiers: column is irrelevant */
-    int cols = 0;
-    KeySym *row = XGetKeyboardMapping(x->dpy, (KeyCode)kc, 1, &cols);
-    if (!row || cols <= 0) {
-        if (row) XFree(row);
-        return 0;
-    }
     int col = -1;
-    for (int c = 0; c < cols; c++)
-        if (row[c] == ks) { col = c; break; }
-    XFree(row);
+    if (x->orig_map && (int)kc >= x->min_kc && (int)kc <= x->max_kc && x->kc_width > 0) {
+        const KeySym *row = &x->orig_map[((int)kc - x->min_kc) * x->kc_width];
+        for (int c = 0; c < x->kc_width; c++) {
+            if (row[c] == ks) { col = c; break; }
+        }
+    } else {
+        int cols = 0;
+        KeySym *row = XGetKeyboardMapping(x->dpy, (KeyCode)kc, 1, &cols);
+        if (!row || cols <= 0) {
+            if (row) XFree(row);
+            return 0;
+        }
+        for (int c = 0; c < cols; c++) {
+            if (row[c] == ks) { col = c; break; }
+        }
+        XFree(row);
+    }
     if (col == 0) return (int)kc;
     if (col == 1) { *need_shift = 1; return (int)kc; }
     /* col >= 2 means AltGr-class layout magic; col == -1 means a stale

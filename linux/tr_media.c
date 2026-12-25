@@ -135,9 +135,12 @@ struct tr_media {
     int damage_event_base;
     int have_damage;
     int dirty;
+    int cursor_dirty;
 
     /* XFixes cursor */
     int have_xfixes;
+    int cursor_hidden;        /* capture thread only */
+    int cursor_hidden_atomic; /* atomic introspection */
 
     /* window capture: shadow/corner exclusion marks (capture thread only) */
     int marks_seq;          /* bumped when capture geometry changes */
@@ -597,8 +600,35 @@ static int tr_open_display(tr_media *m, int initial_active) {
     return 0;
 }
 
+static void tr_set_xfixes_cursor_hidden(tr_media *m, int hide) {
+    if (!m || !m->dpy || !m->have_xfixes) return;
+    if (hide) {
+        if (!m->cursor_hidden) {
+            /* Guard against a prior crashed process leaving cursor hidden;
+             * tr_media_install_xerror_handler swallows BadMatch if already visible. */
+            tr_xerr_flag = 0;
+            XFixesShowCursor(m->dpy, m->root);
+            XSync(m->dpy, False);
+            tr_xerr_flag = 0;
+            XFixesHideCursor(m->dpy, m->root);
+            XSync(m->dpy, False);
+            if (!tr_xerr_flag) {
+                m->cursor_hidden = 1;
+                __atomic_store_n(&m->cursor_hidden_atomic, 1, __ATOMIC_RELEASE);
+            }
+        }
+    } else if (m->cursor_hidden) {
+        tr_xerr_flag = 0;
+        XFixesShowCursor(m->dpy, m->root);
+        XSync(m->dpy, False);
+        m->cursor_hidden = 0;
+        __atomic_store_n(&m->cursor_hidden_atomic, 0, __ATOMIC_RELEASE);
+    }
+}
+
 static void tr_close_display(tr_media *m) {
     if (!m->dpy) return;
+    tr_set_xfixes_cursor_hidden(m, 0);
     tr_destroy_img(m);
     free(m->patch_alpha); m->patch_alpha = NULL;
     free(m->mask_buf); m->mask_buf = NULL;
@@ -1195,8 +1225,9 @@ static void *tr_capture_thread(void *arg) {
             }
             m->frame_buf_sz = 0;
             m->frame_ready = 0;
-            if (m->img || m->mask_buf || m->patch_alpha) {
+            if (m->img || m->mask_buf || m->patch_alpha || m->cursor_hidden) {
                 pthread_mutex_unlock(&m->frame_mu);
+                tr_set_xfixes_cursor_hidden(m, 0);
                 tr_destroy_img(m);
                 free(m->mask_buf); m->mask_buf = NULL;
                 free(m->patch_alpha); m->patch_alpha = NULL;
@@ -1343,8 +1374,8 @@ static void *tr_capture_thread(void *arg) {
         /* 3) Drain XDamage & call XDamageSubtract BEFORE XShmGetImage (P0-1) */
         tr_drain_and_subtract_damage(m, cur_x, cur_y, cur_w, cur_h, wmode);
 
-        /* Optional external X pointer movement tracking (P1-1 / F-22) */
-        int cursor_moved = 0;
+        /* Optional external X pointer movement tracking + instant input wake */
+        int cursor_moved = __atomic_exchange_n(&m->cursor_dirty, 0, __ATOMIC_ACQ_REL) ? 1 : 0;
         if (m->cfg.track_cursor_moves && have_rect) {
             Window rr = None, cr = None;
             int rx = 0, ry = 0, wx = 0, wy = 0;
@@ -1389,6 +1420,7 @@ static void *tr_capture_thread(void *arg) {
                 scratch_cap = want_buf_sz;
             }
 
+            tr_set_xfixes_cursor_hidden(m, (!m->cfg.disable_cursor_overlay) ? 1 : 0);
             int rc = tr_capture_one(m, cur_x, cur_y, cur_w, cur_h, scratch, want_buf_sz);
             if (rc == 0) {
                 int deliver = 1;
@@ -1443,7 +1475,7 @@ static void *tr_capture_thread(void *arg) {
         if (!m->have_damage && m->cfg.skip_clean_frames) {
             poll_ms = (no_damage_hot_frames > 0) ? 50 : 250;
         } else if (wmode || m->cfg.track_cursor_moves) {
-            poll_ms = 100;
+            poll_ms = 33;
         } else if (keepalive_us > 0) {
             poll_ms = (int)(keepalive_us / 1000ull);
             if (poll_ms < 1) poll_ms = 1;
@@ -1482,6 +1514,7 @@ static void *tr_capture_thread(void *arg) {
         next = tr_now_us();
     }
 
+    tr_set_xfixes_cursor_hidden(m, 0);
     free(scratch);
     return NULL;
 }
@@ -1754,6 +1787,17 @@ int tr_media_is_active(tr_media *m) {
 int tr_media_has_damage(tr_media *m) {
     if (!m) return 0;
     return m->have_damage ? 1 : 0;
+}
+
+int tr_media_is_cursor_hidden(tr_media *m) {
+    return m ? __atomic_load_n(&m->cursor_hidden_atomic, __ATOMIC_ACQUIRE) : 0;
+}
+
+void tr_media_notify_cursor_move(tr_media *m) {
+    if (!m) return;
+    __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->cursor_dirty, 1, __ATOMIC_RELEASE);
+    tr_wake_capture(m);
 }
 
 void tr_media_request_keyframe(tr_media *m) {

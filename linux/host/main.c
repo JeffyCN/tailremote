@@ -53,6 +53,15 @@ typedef struct rtc_retire_item_s {
     struct rtc_retire_item_s *next;
 } rtc_retire_item_t;
 
+#define TR_INPUT_Q_CAP 128
+
+typedef struct tr_input_ev_s {
+    int is_json;
+    size_t len;
+    uint8_t small[64];
+    uint8_t *heap;
+} tr_input_ev_t;
+
 struct app_s {
     volatile int running;
     uint64_t frames_in;
@@ -136,6 +145,26 @@ struct app_s {
     volatile uint64_t clip_last_seen_ver;   /* version known seen (POST/clear) - do not push */
     volatile uint64_t clip_last_pushed_ver; /* version last pushed to a viewer */
     volatile int clip_monitor_inited;
+
+    /* Dedicated input worker queue (decouples X11 injection from TailRTC I/O thread) */
+    pthread_mutex_t input_q_mu;
+    pthread_cond_t input_q_cv;
+    tr_input_ev_t input_q[TR_INPUT_Q_CAP];
+    size_t input_q_head;
+    size_t input_q_tail;
+    size_t input_q_count;
+    int input_q_stop;
+    pthread_t input_thread;
+    int input_thread_started;
+
+    /* Pointer sequence & fractional wheel accumulators (protected by input_mu) */
+    uint32_t last_pointer_seq;
+    int has_pointer_seq;
+    float wheel_acc_x;
+    float wheel_acc_y;
+
+    /* Pending cursor-embedded notification for newly opened "input" channel */
+    uint64_t pending_cursor_embedded_gen;
 };
 
 static app_t g_app;
@@ -698,6 +727,9 @@ static void on_dc_open(void *ud, const char *label) {
     if (!app) return;
     __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
     app_log("datachannel open: %s (gen=%llu)", label ? label : "(null)", (unsigned long long)gen);
+    if (label && strcmp(label, "input") == 0) {
+        __atomic_store_n(&app->pending_cursor_embedded_gen, gen, __ATOMIC_RELEASE);
+    }
     rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
 
@@ -756,6 +788,10 @@ static void release_x11_modifiers_safe(app_t *app) {
     pthread_mutex_unlock(&app->input_mu);
 }
 
+static uint32_t read_le32_unaligned(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
     if (!app->input || len < 2) return;
     int rx = 0, ry = 0, rw = 1920, rh = 1080;
@@ -765,16 +801,32 @@ static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
     switch (type) {
     case 0x01: /* mouse move */
         if (len >= 10) {
+            uint32_t seq = read_le32_unaligned(data + 6);
+            if (seq != 0 && app->has_pointer_seq && (int32_t)(seq - app->last_pointer_seq) <= 0) {
+                break;
+            }
+            if (seq != 0) {
+                app->last_pointer_seq = seq;
+                app->has_pointer_seq = 1;
+            }
             uint16_t nx = (uint16_t)(data[2] | ((uint16_t)data[3] << 8));
             uint16_t ny = (uint16_t)(data[4] | ((uint16_t)data[5] << 8));
             int x = clamp_to_rect(rx + (int)((nx / 65535.0) * (rw > 0 ? rw - 1 : 0)), rx, rx + rw - 1);
             int y = clamp_to_rect(ry + (int)((ny / 65535.0) * (rh > 0 ? rh - 1 : 0)), ry, ry + rh - 1);
             tr_input_xtest_mouse_move(app->input, x, y);
+            if (app->media) tr_media_notify_cursor_move(app->media);
         }
         break;
     case 0x02: /* mouse down */
     case 0x03: /* mouse up */
         if (len >= 7) {
+            if (len >= 11) {
+                uint32_t seq = read_le32_unaligned(data + 7);
+                if (seq != 0) {
+                    app->last_pointer_seq = seq;
+                    app->has_pointer_seq = 1;
+                }
+            }
             uint8_t btn = data[2];
             uint16_t nx = (uint16_t)(data[3] | ((uint16_t)data[4] << 8));
             uint16_t ny = (uint16_t)(data[5] | ((uint16_t)data[6] << 8));
@@ -786,20 +838,41 @@ static void handle_input_binary(app_t *app, const uint8_t *data, size_t len) {
             else xbtn = 1; /* left */
             tr_input_xtest_mouse_move(app->input, x, y);
             tr_input_xtest_mouse_button(app->input, xbtn, type == 0x02 ? 1 : 0);
+            if (app->media) tr_media_notify_cursor_move(app->media);
         }
         break;
     case 0x04: /* wheel */
         if (len >= 15) {
-            /* flags at 2, dx at 7 float, dy at 11 float */
-            float dy;
+            uint16_t nx = (uint16_t)(data[3] | ((uint16_t)data[4] << 8));
+            uint16_t ny = (uint16_t)(data[5] | ((uint16_t)data[6] << 8));
+            if (nx != 0 || ny != 0) {
+                int x = clamp_to_rect(rx + (int)((nx / 65535.0) * (rw > 0 ? rw - 1 : 0)), rx, rx + rw - 1);
+                int y = clamp_to_rect(ry + (int)((ny / 65535.0) * (rh > 0 ? rh - 1 : 0)), ry, ry + rh - 1);
+                tr_input_xtest_mouse_move(app->input, x, y);
+                if (app->media) tr_media_notify_cursor_move(app->media);
+            }
+            float dx = 0.0f, dy = 0.0f;
+            memcpy(&dx, data + 7, 4);
             memcpy(&dy, data + 11, 4);
-            /* negative dy -> scroll up (button 4), positive -> down (button 5) */
-            int ticks = (int)(dy / 30.0f);
-            if (ticks == 0 && dy != 0.0f) ticks = dy > 0 ? 1 : -1;
-            if (ticks < 0) {
-                for (int i = 0; i < -ticks && i < 20; i++) { tr_input_xtest_mouse_button(app->input, 4, 1); tr_input_xtest_mouse_button(app->input, 4, 0); }
-            } else if (ticks > 0) {
-                for (int i = 0; i < ticks && i < 20; i++) { tr_input_xtest_mouse_button(app->input, 5, 1); tr_input_xtest_mouse_button(app->input, 5, 0); }
+            app->wheel_acc_y += dy / 30.0f;
+            int ty = (int)app->wheel_acc_y;
+            if (ty != 0) app->wheel_acc_y -= (float)ty;
+            if (ty < -20) ty = -20;
+            if (ty > 20) ty = 20;
+            if (ty < 0) {
+                for (int i = 0; i < -ty; i++) { tr_input_xtest_mouse_button(app->input, 4, 1); tr_input_xtest_mouse_button(app->input, 4, 0); }
+            } else if (ty > 0) {
+                for (int i = 0; i < ty; i++) { tr_input_xtest_mouse_button(app->input, 5, 1); tr_input_xtest_mouse_button(app->input, 5, 0); }
+            }
+            app->wheel_acc_x += dx / 30.0f;
+            int tx = (int)app->wheel_acc_x;
+            if (tx != 0) app->wheel_acc_x -= (float)tx;
+            if (tx < -20) tx = -20;
+            if (tx > 20) tx = 20;
+            if (tx < 0) {
+                for (int i = 0; i < -tx; i++) { tr_input_xtest_mouse_button(app->input, 6, 1); tr_input_xtest_mouse_button(app->input, 6, 0); }
+            } else if (tx > 0) {
+                for (int i = 0; i < tx; i++) { tr_input_xtest_mouse_button(app->input, 7, 1); tr_input_xtest_mouse_button(app->input, 7, 0); }
             }
         }
         break;
@@ -886,7 +959,10 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
         double y = clamp01(json_get_number(buf, "y", 0));
         int px = clamp_to_rect(rx + (int)(x * (rw - 1)), rx, rx + rw - 1);
         int py = clamp_to_rect(ry + (int)(y * (rh - 1)), ry, ry + rh - 1);
-        if (app->input) tr_input_xtest_mouse_move(app->input, px, py);
+        if (app->input) {
+            tr_input_xtest_mouse_move(app->input, px, py);
+            if (app->media) tr_media_notify_cursor_move(app->media);
+        }
     } else if (strcmp(type, "mouse_down") == 0 || strcmp(type, "mousedown") == 0) {
         double x = clamp01(json_get_number(buf, "x", 0));
         double y = clamp01(json_get_number(buf, "y", 0));
@@ -897,6 +973,7 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
         if (app->input) {
             tr_input_xtest_mouse_move(app->input, px, py);
             tr_input_xtest_mouse_button(app->input, xbtn, 1);
+            if (app->media) tr_media_notify_cursor_move(app->media);
         }
     } else if (strcmp(type, "mouse_up") == 0 || strcmp(type, "mouseup") == 0) {
         double x = clamp01(json_get_number(buf, "x", 0));
@@ -908,6 +985,7 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
         if (app->input) {
             tr_input_xtest_mouse_move(app->input, px, py);
             tr_input_xtest_mouse_button(app->input, xbtn, 0);
+            if (app->media) tr_media_notify_cursor_move(app->media);
         }
     } else if (strcmp(type, "click") == 0) {
         double x = clamp01(json_get_number(buf, "x", 0));
@@ -920,6 +998,7 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
             tr_input_xtest_mouse_move(app->input, px, py);
             tr_input_xtest_mouse_button(app->input, xbtn, 1);
             tr_input_xtest_mouse_button(app->input, xbtn, 0);
+            if (app->media) tr_media_notify_cursor_move(app->media);
         }
     } else if (strcmp(type, "text") == 0) {
         /* Finished text from viewer IME / soft keyboard -> inject via x11_text.
@@ -961,6 +1040,111 @@ static void handle_input_json(app_t *app, const char *msg, size_t len) {
     pthread_mutex_unlock(&app->input_mu);
 }
 
+static void input_worker_enqueue(app_t *app, int is_json, const uint8_t *data, size_t len) {
+    if (!app || !data || len == 0 || len > 8192u) return;
+    pthread_mutex_lock(&app->input_q_mu);
+    if (app->input_q_stop) {
+        pthread_mutex_unlock(&app->input_q_mu);
+        return;
+    }
+    /* Coalesce consecutive binary mouse moves at the tail of the queue */
+    if (!is_json && data[0] == 0x01 && len <= sizeof(app->input_q[0].small) && app->input_q_count > 0) {
+        size_t last = (app->input_q_tail + TR_INPUT_Q_CAP - 1u) % TR_INPUT_Q_CAP;
+        tr_input_ev_t *prev = &app->input_q[last];
+        if (!prev->is_json && !prev->heap && prev->len >= 1 && prev->small[0] == 0x01) {
+            memcpy(prev->small, data, len);
+            prev->len = len;
+            pthread_mutex_unlock(&app->input_q_mu);
+            return;
+        }
+    }
+    if (app->input_q_count >= TR_INPUT_Q_CAP) {
+        /* Queue full: drop oldest item to keep queue bounded */
+        tr_input_ev_t *old = &app->input_q[app->input_q_head];
+        free(old->heap);
+        old->heap = NULL;
+        app->input_q_head = (app->input_q_head + 1u) % TR_INPUT_Q_CAP;
+        app->input_q_count--;
+    }
+    tr_input_ev_t *ev = &app->input_q[app->input_q_tail];
+    ev->is_json = is_json;
+    ev->len = len;
+    ev->heap = NULL;
+    if (len <= sizeof(ev->small)) {
+        memcpy(ev->small, data, len);
+    } else {
+        ev->heap = (uint8_t *)malloc(len);
+        if (!ev->heap) {
+            pthread_mutex_unlock(&app->input_q_mu);
+            return;
+        }
+        memcpy(ev->heap, data, len);
+    }
+    app->input_q_tail = (app->input_q_tail + 1u) % TR_INPUT_Q_CAP;
+    app->input_q_count++;
+    pthread_cond_signal(&app->input_q_cv);
+    pthread_mutex_unlock(&app->input_q_mu);
+}
+
+static void *input_worker_main(void *arg) {
+    app_t *app = (app_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&app->input_q_mu);
+        while (app->input_q_count == 0 && !app->input_q_stop) {
+            pthread_cond_wait(&app->input_q_cv, &app->input_q_mu);
+        }
+        if (app->input_q_count == 0 && app->input_q_stop) {
+            pthread_mutex_unlock(&app->input_q_mu);
+            break;
+        }
+        tr_input_ev_t ev = app->input_q[app->input_q_head];
+        app->input_q[app->input_q_head].heap = NULL;
+        app->input_q_head = (app->input_q_head + 1u) % TR_INPUT_Q_CAP;
+        app->input_q_count--;
+        pthread_mutex_unlock(&app->input_q_mu);
+
+        const uint8_t *payload = ev.heap ? ev.heap : ev.small;
+        if (ev.is_json) {
+            handle_input_json(app, (const char *)payload, ev.len);
+        } else {
+            handle_input_binary(app, payload, ev.len);
+        }
+        free(ev.heap);
+    }
+    return NULL;
+}
+
+static void input_worker_start(app_t *app) {
+    pthread_mutex_lock(&app->input_q_mu);
+    app->input_q_stop = 0;
+    app->input_q_head = 0;
+    app->input_q_tail = 0;
+    app->input_q_count = 0;
+    pthread_mutex_unlock(&app->input_q_mu);
+    if (pthread_create(&app->input_thread, NULL, input_worker_main, app) == 0) {
+        app->input_thread_started = 1;
+    }
+}
+
+static void input_worker_stop(app_t *app) {
+    if (!app || !app->input_thread_started) return;
+    pthread_mutex_lock(&app->input_q_mu);
+    app->input_q_stop = 1;
+    pthread_cond_broadcast(&app->input_q_cv);
+    pthread_mutex_unlock(&app->input_q_mu);
+    pthread_join(app->input_thread, NULL);
+    app->input_thread_started = 0;
+    pthread_mutex_lock(&app->input_q_mu);
+    while (app->input_q_count > 0) {
+        tr_input_ev_t *ev = &app->input_q[app->input_q_head];
+        free(ev->heap);
+        ev->heap = NULL;
+        app->input_q_head = (app->input_q_head + 1u) % TR_INPUT_Q_CAP;
+        app->input_q_count--;
+    }
+    pthread_mutex_unlock(&app->input_q_mu);
+}
+
 static void on_dc_message(void *ud, const uint8_t *data, size_t len) {
     /* F-01 BLOCKER fix: extract app_t via refcounted rtc_cb_ctx_t + active generation check */
     uint64_t gen = 0;
@@ -968,10 +1152,12 @@ static void on_dc_message(void *ud, const uint8_t *data, size_t len) {
     if (!app) return;
     if (data && len > 0 && __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE) != gen) {
         __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
-        if (data[0] >= 0x01 && data[0] <= 0x06) {
-            handle_input_binary(app, data, len);
+        if (len == 16u && memcmp(data, "request-keyframe", 16u) == 0) {
+            if (app->media) tr_media_request_keyframe(app->media);
+        } else if (data[0] >= 0x01 && data[0] <= 0x06) {
+            input_worker_enqueue(app, 0, data, len);
         } else if (data[0] == '{') {
-            handle_input_json(app, (const char *)data, len);
+            input_worker_enqueue(app, 1, data, len);
         }
     }
     rtc_cb_leave((rtc_cb_ctx_t *)ud);
@@ -999,8 +1185,9 @@ static void on_media_frame(void *user, const tr_media_frame *f) {
     int attempted = 0;
     uint64_t send_gen = 0;
 
-    /* F-23: verify media_active_flag, active_rtc_gen, and pending_disc_gen INSIDE rtc_mu */
-    if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+    /* P0-06: block on rtc_mu (leaf lock, <20us ring copy) so encoded P-frames are never dropped */
+    pthread_mutex_lock(&app->rtc_mu);
+    {
         uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
         uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
         if (app->rtc &&
@@ -1011,8 +1198,8 @@ static void on_media_frame(void *user, const tr_media_frame *f) {
             attempted = 1;
             r = tailrtc_send_video_frame_ex(app->rtc, &vf);
         }
-        pthread_mutex_unlock(&app->rtc_mu);
     }
+    pthread_mutex_unlock(&app->rtc_mu);
 
     if (attempted && r >= 0) {
         uint64_t now = now_ms();
@@ -1026,8 +1213,11 @@ static void on_media_frame(void *user, const tr_media_frame *f) {
                                               0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
     } else if (__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) {
-        /* F-02: if trylock failed or send returned <0 on an IDR (or before first post-connect IDR),
-         * arm 50/100/250ms backoff IDR retry so static desktop never stays black. */
+        if (attempted && r < 0 && app->media) {
+            /* Dropped frame breaks inter-prediction chain; request fresh IDR immediately */
+            tr_media_request_keyframe(app->media);
+        }
+        /* F-02: arm 50/100/250ms backoff IDR retry so static desktop never stays black. */
         uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
         if (agen > 0 && (f->is_keyframe || __atomic_load_n(&app->sent_video_gen, __ATOMIC_ACQUIRE) != agen)) {
             uint64_t prev_p = __atomic_exchange_n(&app->pending_idr_gen, agen, __ATOMIC_ACQ_REL);
@@ -1054,7 +1244,8 @@ static void on_audio_packet(void *user, const uint8_t *opus_data, size_t len,
     app_t *app = (app_t *)user;
     if (!app || !opus_data || len == 0) return;
     if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return;
-    if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+    pthread_mutex_lock(&app->rtc_mu);
+    {
         uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
         uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
         if (app->rtc && app->rtc_gen == agen && dgen != agen) {
@@ -1062,8 +1253,8 @@ static void on_audio_packet(void *user, const uint8_t *opus_data, size_t len,
                 __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
             }
         }
-        pthread_mutex_unlock(&app->rtc_mu);
     }
+    pthread_mutex_unlock(&app->rtc_mu);
 }
 
 static tailrtc_t *create_rtc_instance(app_t *app, uint64_t gen, rtc_cb_ctx_t **out_ctx) {
@@ -1832,6 +2023,13 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                      (unsigned)getpid(), (unsigned)app->port, (unsigned)app->session_seq);
             snprintf(session_id_resp, sizeof(session_id_resp), "%s", app->session_id);
             app->last_error[0] = '\0';
+            __atomic_store_n(&app->pending_cursor_embedded_gen, 0ull, __ATOMIC_RELEASE);
+            pthread_mutex_lock(&app->input_mu);
+            app->has_pointer_seq = 0;
+            app->last_pointer_seq = 0;
+            app->wheel_acc_x = 0.0f;
+            app->wheel_acc_y = 0.0f;
+            pthread_mutex_unlock(&app->input_mu);
             __atomic_store_n(&app->media_active_flag, 1, __ATOMIC_RELEASE);
             if (app->media) {
                 tr_media_set_active(app->media, 1);
@@ -2121,6 +2319,22 @@ static void session_housekeeping_tick(app_t *app) {
                     }
                 }
             }
+
+            /* 6) Notify browser whether cursor pixels are embedded in video stream */
+            if (!do_hibernate &&
+                __atomic_load_n(&app->pending_cursor_embedded_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+                const char *cmsg = app->xvfb_started_by_us
+                    ? "{\"type\":\"cursor-embedded\",\"embedded\":false}"
+                    : "{\"type\":\"cursor-embedded\",\"embedded\":true}";
+                if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+                    if (app->rtc && app->rtc_gen == cur_gen) {
+                        if (tailrtc_send_datachannel(app->rtc, cmsg, strlen(cmsg)) == 0) {
+                            __atomic_store_n(&app->pending_cursor_embedded_gen, 0ull, __ATOMIC_RELEASE);
+                        }
+                    }
+                    pthread_mutex_unlock(&app->rtc_mu);
+                }
+            }
         }
     }
 
@@ -2362,6 +2576,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     } else {
         app_log("x11_text ready on %s", app->display_name);
     }
+    input_worker_start(app);
 
     /* Clipboard sync (X11 CLIPBOARD owner + watcher); non-fatal without X */
     if (tr_clipboard_start(app->display_name) != 0) {
@@ -2393,7 +2608,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     mcfg.idle_keepalive_ms = 1000;
     mcfg.enc_threads = 2;
     mcfg.disable_cursor_overlay = 0; /* F-22: preserve cursor shape overlay on captured frames */
-    mcfg.track_cursor_moves = app->xvfb_started_by_us ? 0 : 1;
+    mcfg.track_cursor_moves = 1;
 
     app->media = tr_media_create(&mcfg);
     if (!app->media) {
@@ -2401,6 +2616,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         tailrtc_destroy(app->rtc); app->rtc = NULL;
         rtc_cb_leave(app->rtc_ctx); app->rtc_ctx = NULL;
         drain_rtc_retire_queue(app, 1);
+        input_worker_stop(app);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -2433,6 +2649,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (ertc) tailrtc_destroy(ertc);
         if (ectx) rtc_cb_leave(ectx);
         drain_rtc_retire_queue(app, 1);
+        input_worker_stop(app);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -2454,6 +2671,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (ertc) tailrtc_destroy(ertc);
         if (ectx) rtc_cb_leave(ectx);
         drain_rtc_retire_queue(app, 1);
+        input_worker_stop(app);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
         tr_clipboard_stop();
@@ -2531,6 +2749,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
     if (final_ctx) rtc_cb_leave(final_ctx);
     drain_rtc_retire_queue(app, 1);
 
+    input_worker_stop(app);
     if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
     if (app->input) { tr_input_close(app->input); app->input = NULL; }
     tr_clipboard_stop();
@@ -2582,6 +2801,8 @@ static int do_start(int argc, char **argv) {
     pthread_mutex_init(&app->rtc_mu, NULL);
     pthread_mutex_init(&app->retire_mu, NULL);
     pthread_mutex_init(&app->input_mu, NULL);
+    pthread_mutex_init(&app->input_q_mu, NULL);
+    pthread_cond_init(&app->input_q_cv, NULL);
     app->port = port_s ? (uint16_t)atoi(port_s) : 18989;
     strncpy(app->bind_addr, bind_s ? bind_s : "127.0.0.1", sizeof(app->bind_addr)-1);
     strncpy(app->display_name, display_s ? display_s : ":97", sizeof(app->display_name)-1);
@@ -2719,8 +2940,8 @@ static int do_start(int argc, char **argv) {
     const char *url_host = (app->bind_addr[0] && strcmp(app->bind_addr, "0.0.0.0") != 0) ? app->bind_addr : "127.0.0.1";
     const char *eff_tok = app->no_token ? "" : (rtok[0] ? rtok : app->token);
     char url_buf[4096];
-    if (app->no_token) snprintf(url_buf, sizeof(url_buf), "http://%s:%u/", url_host, (unsigned)rport);
-    else snprintf(url_buf, sizeof(url_buf), "http://%s:%u/?token=%s", url_host, (unsigned)rport, eff_tok);
+    if (app->no_token) snprintf(url_buf, sizeof(url_buf), "http://%.63s:%u/", url_host, (unsigned)rport);
+    else snprintf(url_buf, sizeof(url_buf), "http://%.63s:%u/?token=%.127s", url_host, (unsigned)rport, eff_tok);
     if (json_out) {
         printf("{\"ok\":%s,\"running\":%s,\"pid\":%d,\"port\":%u,\"display\":\"%s\",\"token\":\"%s\",\"no_token\":%s,\"url\":\"%s\",\"state\":\"%s\"}\n",
                ok?"true":"false", ok?"true":"false", (int)(rpid?rpid:pid), (unsigned)rport, rdisp[0]?rdisp:app->display_name,

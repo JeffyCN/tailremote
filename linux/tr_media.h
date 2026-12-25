@@ -103,6 +103,8 @@ void tr_media_destroy(tr_media *m);
 void tr_media_set_active(tr_media *m, int active); /* 1 = wake & force IDR, 0 = hibernate */
 int  tr_media_is_active(tr_media *m);              /* returns 0 or 1 */
 int  tr_media_has_damage(tr_media *m);             /* 1 if XDamage extension is active */
+int  tr_media_is_cursor_hidden(tr_media *m);       /* 1 if XFixesHideCursor is currently active */
+void tr_media_notify_cursor_move(tr_media *m);     /* lock-free wake on pointer move */
 
 /* Contract stubs: mirror tailrtc_config_t callbacks. Thread-safe. */
 void tr_media_request_keyframe(tr_media *m); /* forces next frame IDR & wakes static poll */

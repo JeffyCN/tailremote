@@ -168,7 +168,18 @@ open ~/Applications/TailRemote.app
 
 # Windows (CMake 3.24+ / Visual Studio 2022 Build Tools)
 .\windows\build.ps1 -Architecture x64
+
+# Linux X11/Xvfb host (CMake 3.16+, OpenSSL 3, libx264, X11/XFixes/XDamage/Xtst, ALSA, Opus)
+bash linux/build.sh
+./linux/build/trlinux start --foreground --bind 127.0.0.1 --port 7444 --display :97 --web-root ./web
 ```
+
+### Linux Host & Private Overlay Gateway Notes
+
+- **Crypto backend**: Linux builds link against the system OpenSSL 3 library (`TAILRTC_CRYPTO_BACKEND=openssl`) without bundling architecture-specific static archives, enabling native and cross-compiled `aarch64`/`armhf`/`x86_64` builds.
+- **Network isolation**: Non-wildcard `--bind` addresses and `--allow-cidr` lists scope both HTTP signaling and TailRTC UDP/ICE sockets.
+- **Session security**: Managed `Xvfb` displays use a per-session `0600` `MIT-MAGIC-COOKIE-1` `Xauthority` file (`-auth`), `O_CLOEXEC`/`SOCK_CLOEXEC` file descriptors, and a dedicated input worker thread decoupled from TailRTC I/O.
+- **Overlay gateway**: `deploy/proxy/tailremote-gateway.service` provisions private `0700` `StateDirectory` and `RuntimeDirectory` paths (for spool, overrides, and SSH `ControlMaster` sockets), and enforces protected-path guards across all file hub write, upload, chmod, mkdir, paste, rename, and delete routes.
 
 See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for Apple notarization (`macos/release.sh`), benchmark harness, and E2E test instructions.
 

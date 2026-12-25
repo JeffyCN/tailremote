@@ -103,8 +103,12 @@ if [[ "$(uname -s)" == "Darwin" && -d "$APPLE_ALT_DIR" ]]; then
 fi
 
 C_FLAGS="-Oz -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden -DNDEBUG"
+EXTRA_CMAKE_ARGS=()
 if [[ "$(uname -s)" == "Darwin" ]]; then
     C_FLAGS+=" -flto=thin"
+    EXTRA_CMAKE_ARGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$OSX_DEPLOYMENT_TARGET" -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH")
+elif [[ "$(uname -s)" == "Linux" ]]; then
+    C_FLAGS+=" -fno-exceptions -fomit-frame-pointer -fno-ident -fmerge-all-constants"
 fi
 CMAKE_ARGS=(
     -S "$SRC_DIR"
@@ -118,11 +122,8 @@ CMAKE_ARGS=(
     -DUSE_STATIC_MBEDTLS_LIBRARY=ON
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
     -DMBEDTLS_FATAL_WARNINGS=OFF
+    "${EXTRA_CMAKE_ARGS[@]}"
 )
-
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    CMAKE_ARGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$OSX_DEPLOYMENT_TARGET" -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH")
-fi
 
 echo "Configuring minimal Mbed TLS ${MBEDTLS_VERSION}..."
 cmake "${CMAKE_ARGS[@]}"
@@ -148,10 +149,8 @@ CMAKE_ARGS_SRV=(
     -DUSE_STATIC_MBEDTLS_LIBRARY=ON
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
     -DMBEDTLS_FATAL_WARNINGS=OFF
+    "${EXTRA_CMAKE_ARGS[@]}"
 )
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    CMAKE_ARGS_SRV+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$OSX_DEPLOYMENT_TARGET" -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH")
-fi
 echo "Configuring DTLS-server-only Mbed TLS ${MBEDTLS_VERSION}..."
 cmake "${CMAKE_ARGS_SRV[@]}"
 echo "Building DTLS-server-only libmbedtls_srv.a (${JOBS} jobs)..."

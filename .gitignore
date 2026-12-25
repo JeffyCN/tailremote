@@ -1,6 +1,7 @@
 # build artifacts
 build/
 build-*/
+tailrtc/.deps/
 __pycache__/
 *.pyc
 *.o

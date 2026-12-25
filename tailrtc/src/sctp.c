@@ -1,11 +1,5 @@
 #include "sctp_internal.h"
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-#include <mbedtls/entropy.h>
-#endif
-#include <mbedtls/md.h>
-#include <mbedtls/platform_util.h>
-
 #include <stdlib.h>
 #include <string.h>
 
@@ -56,17 +50,7 @@ static uint32_t sctp_packet_crc32c(const uint8_t *pkt, size_t len)
 
 static int sctp_random_bytes(uint8_t *out, size_t len)
 {
-#if defined(_WIN32)
-    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
-#elif defined(__APPLE__)
-    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
-#else
-    mbedtls_entropy_context ent;
-    mbedtls_entropy_init(&ent);
-    int rc = mbedtls_entropy_func(&ent, out, len);
-    mbedtls_entropy_free(&ent);
-    return (rc == 0) ? 0 : -1;
-#endif
+    return tailrtc_random_bytes(out, len);
 }
 
 static bool sctp_compute_cookie_mac(const uint8_t secret[32],
@@ -74,13 +58,12 @@ static bool sctp_compute_cookie_mac(const uint8_t secret[32],
                                     uint8_t out_mac[16])
 {
     uint8_t digest[32];
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!md || mbedtls_md_hmac(md, secret, 32u, body, 32u, digest) != 0) {
-        mbedtls_platform_zeroize(digest, sizeof(digest));
+    if (tailrtc_hmac_sha256(secret, 32u, body, 32u, digest) != 0) {
+        tailrtc_zeroize(digest, sizeof(digest));
         return false;
     }
     memcpy(out_mac, digest, 16u);
-    mbedtls_platform_zeroize(digest, sizeof(digest));
+    tailrtc_zeroize(digest, sizeof(digest));
     return true;
 }
 
@@ -203,7 +186,7 @@ tailrtc_sctp_t *tailrtc_sctp_create(const tailrtc_sctp_config_t *cfg)
     sctp->cfg = *cfg;
     if (sctp->cfg.local_port == 0) sctp->cfg.local_port = 5000u;
     if (sctp->cfg.remote_port == 0) sctp->cfg.remote_port = 5000u;
-    sctp->state = SCTP_STATE_CLOSED;
+    sctp->state = sctp->cfg.is_client ? SCTP_STATE_CLOSED : SCTP_STATE_LISTEN;
     sctp->peer_a_rwnd = SCTP_DEFAULT_RWND;
     sctp->cwnd = 65536u;
     sctp->ssthresh = SCTP_DEFAULT_RWND;
@@ -231,7 +214,7 @@ void tailrtc_sctp_destroy(tailrtc_sctp_t *sctp)
     if (!sctp) {
         return;
     }
-    mbedtls_platform_zeroize(sctp->cookie_secret, sizeof(sctp->cookie_secret));
+    tailrtc_zeroize(sctp->cookie_secret, sizeof(sctp->cookie_secret));
     tailrtc_mutex_destroy(&sctp->tx_msg_lock);
     free(sctp);
 }
@@ -326,6 +309,9 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 }
             }
         } else if (ctype == SCTP_CHUNK_COOKIE_ECHO) {
+            if (sctp->state == SCTP_STATE_CLOSED) {
+                return -4;
+            }
             if (rx_vtag != sctp->local_vtag || body_len != SCTP_COOKIE_SIZE) {
                 return -4;
             }

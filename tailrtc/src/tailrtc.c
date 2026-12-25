@@ -1,5 +1,6 @@
 #include "tailrtc_internal.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -9,10 +10,12 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 #else
+#include <errno.h>
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/time.h>
 #if !defined(__APPLE__)
-#include <mbedtls/entropy.h>
+#include <sys/random.h>
 #endif
 #endif
 
@@ -95,21 +98,6 @@ uint64_t tailrtc_now_unix_us(void)
 }
 #endif
 
-int tailrtc_random_bytes(uint8_t *out, size_t len)
-{
-#if defined(_WIN32)
-    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
-#elif defined(__APPLE__)
-    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
-#else
-    mbedtls_entropy_context ent;
-    mbedtls_entropy_init(&ent);
-    int rc = mbedtls_entropy_func(&ent, out, len);
-    mbedtls_entropy_free(&ent);
-    return (rc == 0) ? 0 : -1;
-#endif
-}
-
 static int random_alnum(char *out, size_t count)
 {
     static const char k_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -137,6 +125,60 @@ static void set_nonblocking(tailrtc_sock_t fd)
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 #endif
+}
+
+static void set_cloexec(tailrtc_sock_t fd)
+{
+#if !defined(_WIN32)
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    if (fdflags >= 0) {
+        (void)fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+    }
+#else
+    (void)fd;
+#endif
+}
+
+static void parse_allow_cidrs(tailrtc_t *rtc, const char *spec)
+{
+    if (!rtc || !spec || !spec[0]) {
+        return;
+    }
+    const char *p = spec;
+    while (*p && rtc->allow_cidr_count < 16u) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        char item[64];
+        size_t len = (size_t)(end - p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0 && len < sizeof(item)) {
+            memcpy(item, p, len);
+            item[len] = '\0';
+            int prefix = 32;
+            char *slash = strchr(item, '/');
+            if (slash) {
+                *slash = '\0';
+                char *ep = NULL;
+                long v = strtol(slash + 1, &ep, 10);
+                if (!ep || *ep != '\0' || v < 0 || v > 32) {
+                    p = (*end == ',') ? end + 1 : end;
+                    continue;
+                }
+                prefix = (int)v;
+            }
+            struct in_addr a;
+            if (inet_pton(AF_INET, item, &a) == 1) {
+                uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+                uint32_t net = ntohl(a.s_addr) & mask;
+                rtc->allow_cidrs[rtc->allow_cidr_count].net_host = net;
+                rtc->allow_cidrs[rtc->allow_cidr_count].mask_host = mask;
+                rtc->allow_cidr_count++;
+            }
+        }
+        p = (*end == ',') ? end + 1 : end;
+    }
 }
 
 static void disable_udp_connreset(tailrtc_sock_t fd)
@@ -275,38 +317,57 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     }
 
     int dual_stack = 0;
-    rtc->sock = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (tailrtc_sock_is_valid(rtc->sock)) {
-        int v6only = 0;
-        if (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) == 0) {
-            struct sockaddr_in6 bind6;
-            memset(&bind6, 0, sizeof(bind6));
-            bind6.sin6_family = AF_INET6;
-            bind6.sin6_addr = in6addr_any;
-            bind6.sin6_port = 0;
-            if (bind(rtc->sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
-                socklen_t alen6 = sizeof(bind6);
-                if (getsockname(rtc->sock, (struct sockaddr *)&bind6, &alen6) == 0) {
-                    rtc->local_port = ntohs(bind6.sin6_port);
-                    dual_stack = 1;
+    struct in_addr bind_ipv4;
+    int has_explicit_ipv4 = 0;
+    if (config && config->bind_addr && config->bind_addr[0] &&
+        strcmp(config->bind_addr, "0.0.0.0") != 0 &&
+        inet_pton(AF_INET, config->bind_addr, &bind_ipv4) == 1) {
+        has_explicit_ipv4 = 1;
+    }
+    if (config && config->allow_cidrs && config->allow_cidrs[0]) {
+        parse_allow_cidrs(rtc, config->allow_cidrs);
+    }
+
+    int dgram_type = SOCK_DGRAM;
+#if defined(SOCK_CLOEXEC)
+    dgram_type |= SOCK_CLOEXEC;
+#endif
+    if (!has_explicit_ipv4) {
+        rtc->sock = socket(AF_INET6, dgram_type, 0);
+        if (tailrtc_sock_is_valid(rtc->sock)) {
+            set_cloexec(rtc->sock);
+            int v6only = 0;
+            if (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) == 0) {
+                struct sockaddr_in6 bind6;
+                memset(&bind6, 0, sizeof(bind6));
+                bind6.sin6_family = AF_INET6;
+                bind6.sin6_addr = in6addr_any;
+                bind6.sin6_port = 0;
+                if (bind(rtc->sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
+                    socklen_t alen6 = sizeof(bind6);
+                    if (getsockname(rtc->sock, (struct sockaddr *)&bind6, &alen6) == 0) {
+                        rtc->local_port = ntohs(bind6.sin6_port);
+                        dual_stack = 1;
+                    }
                 }
             }
-        }
-        if (!dual_stack) {
-            tailrtc_sock_close(rtc->sock);
-            rtc->sock = TAILRTC_INVALID_SOCK;
+            if (!dual_stack) {
+                tailrtc_sock_close(rtc->sock);
+                rtc->sock = TAILRTC_INVALID_SOCK;
+            }
         }
     }
     if (!dual_stack) {
-        rtc->sock = socket(AF_INET, SOCK_DGRAM, 0);
+        rtc->sock = socket(AF_INET, dgram_type, 0);
         if (!tailrtc_sock_is_valid(rtc->sock)) {
             tailrtc_destroy(rtc);
             return NULL;
         }
+        set_cloexec(rtc->sock);
         struct sockaddr_in bind4;
         memset(&bind4, 0, sizeof(bind4));
         bind4.sin_family = AF_INET;
-        bind4.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind4.sin_addr.s_addr = has_explicit_ipv4 ? bind_ipv4.s_addr : htonl(INADDR_ANY);
         bind4.sin_port = 0;
         if (bind(rtc->sock, (struct sockaddr *)&bind4, sizeof(bind4)) != 0) {
             tailrtc_destroy(rtc);
@@ -351,6 +412,8 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
         tailrtc_destroy(rtc);
         return NULL;
     }
+    set_cloexec(rtc->wake_pipe[0]);
+    set_cloexec(rtc->wake_pipe[1]);
     set_nonblocking(rtc->wake_pipe[0]);
     set_nonblocking(rtc->wake_pipe[1]);
 #endif
@@ -437,6 +500,14 @@ void tailrtc_set_preferred_codec(tailrtc_t *rtc, const char *codec)
     rtc->preferred_codec[n] = '\0';
 }
 
+void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled)
+{
+    if (!rtc) {
+        return;
+    }
+    rtc->prefer_h265_main10 = enabled ? 1 : 0;
+}
+
 void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled)
 {
     if (!rtc) {
@@ -477,6 +548,10 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     }
 
     const char *pref = rtc->preferred_codec[0] ? rtc->preferred_codec : NULL;
+    if (rtc->prefer_h265_main10 && pref &&
+        (strcasecmp(pref, "H265") == 0 || strcasecmp(pref, "HEVC") == 0)) {
+        pref = "H265-MAIN10";
+    }
     if (tailrtc_sdp_parse_offer_ex(offer_sdp, pref, &rtc->offer) != 0) {
         return -3;
     }
@@ -533,7 +608,8 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
 
     atomic_store_explicit(&rtc->video_enabled, offer_video_send_enabled(&rtc->offer), memory_order_release);
 
-    if (rtc->offer.has_audio && rtc->offer.audio_pt > 0) {
+    int audio_enabled = tailrtc_sdp_audio_send_enabled(&rtc->offer);
+    if (audio_enabled) {
         atomic_store_explicit(&rtc->audio_pt, rtc->offer.audio_pt, memory_order_release);
         atomic_store_explicit(&rtc->audio_stereo, rtc->offer.audio_stereo, memory_order_release);
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
@@ -585,7 +661,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     ap.video_ssrc = rtc->video_ssrc;
     ap.rtx_ssrc = rtc->rtx_ssrc;
     ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = rtc->offer.has_audio ? 1 : 0;
+    ap.accept_audio = audio_enabled;
     ap.accept_application = rtc->offer.has_application ? 1 : 0;
     ap.sdp_version = rtc->sdp_version;
     ap.local_port = rtc->local_port;
@@ -599,7 +675,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     tailrtc_mutex_lock(&rtc->stats_lock);
     rtc->negotiated_codec = rtc->offer.video_codec;
     rtc->negotiated_video_pt = rtc->offer.video_pt;
-    rtc->negotiated_h264_pt = rtc->offer.h264_pt;
     rtc->negotiated_rtx_pt = rtc->offer.rtx_pt;
     rtc->negotiated_twcc_ext_id = rtc->offer.twcc_ext_id;
     rtc->available_outgoing_bitrate_bps = rtc->bwe.target_bps;
@@ -610,6 +685,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     memcpy(rtc->negotiated_fmtp,
            rtc->offer.video_fmtp,
            sizeof(rtc->negotiated_fmtp));
+    rtc->negotiated_h265_profile_id = rtc->offer.h265_profile_id;
     tailrtc_mutex_unlock(&rtc->stats_lock);
 
     rtc->has_offer = 1;
@@ -632,7 +708,9 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     }
 
     const char *pref = rtc->offer.has_video
-        ? (rtc->offer.video_codec == TAILRTC_CODEC_H265 ? "H265" : "H264")
+        ? (rtc->offer.video_codec == TAILRTC_CODEC_H265
+            ? (rtc->offer.h265_profile_id == 2 ? "H265-MAIN10" : "H265")
+            : "H264")
         : (rtc->preferred_codec[0] ? rtc->preferred_codec : NULL);
     tailrtc_sdp_offer_t new_offer;
     if (tailrtc_sdp_parse_offer_ex(offer_sdp, pref, &new_offer) != 0) {
@@ -653,6 +731,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     memcpy(new_offer.h264_profile_level_id, rtc->offer.h264_profile_level_id,
            sizeof(new_offer.h264_profile_level_id));
     memcpy(new_offer.video_fmtp, rtc->offer.video_fmtp, sizeof(new_offer.video_fmtp));
+    new_offer.h265_profile_id = rtc->offer.h265_profile_id;
     new_offer.playout_delay_ext_id = rtc->offer.playout_delay_ext_id;
     new_offer.twcc_ext_id = rtc->offer.twcc_ext_id;
     new_offer.fb_nack = rtc->offer.fb_nack;
@@ -662,6 +741,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
 
     rtc->sdp_version++;
 
+    int audio_enabled = tailrtc_sdp_audio_send_enabled(&new_offer);
     tailrtc_sdp_answer_params_t ap;
     memset(&ap, 0, sizeof(ap));
     ap.offer = &new_offer;
@@ -672,7 +752,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     ap.video_ssrc = rtc->video_ssrc;
     ap.rtx_ssrc = rtc->rtx_ssrc;
     ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = new_offer.has_audio ? 1 : 0;
+    ap.accept_audio = audio_enabled;
     ap.accept_application = (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0;
     ap.sdp_version = rtc->sdp_version;
     ap.local_port = rtc->local_port;
@@ -693,7 +773,7 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
 
     atomic_store_explicit(&rtc->video_enabled, offer_video_send_enabled(&new_offer), memory_order_release);
 
-    if (new_offer.has_audio && new_offer.audio_pt > 0) {
+    if (audio_enabled) {
         atomic_store_explicit(&rtc->audio_pt, new_offer.audio_pt, memory_order_release);
         atomic_store_explicit(&rtc->audio_stereo, new_offer.audio_stereo, memory_order_release);
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
@@ -744,7 +824,6 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
     out->available_outgoing_bitrate_bps = rtc->available_outgoing_bitrate_bps;
     out->target_bitrate_bps = rtc->target_bitrate_bps;
     out->negotiated_codec = rtc->negotiated_codec;
-    out->negotiated_h264_pt = rtc->negotiated_h264_pt;
     out->negotiated_video_pt = rtc->negotiated_video_pt;
     out->negotiated_rtx_pt = rtc->negotiated_rtx_pt;
     out->negotiated_twcc_ext_id = rtc->negotiated_twcc_ext_id;
@@ -752,6 +831,7 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
            sizeof(out->negotiated_profile_level_id));
     memcpy(out->negotiated_fmtp, rtc->negotiated_fmtp,
            sizeof(out->negotiated_fmtp));
+    out->negotiated_h265_profile_id = rtc->negotiated_h265_profile_id;
     tailrtc_mutex_unlock(&rtc->stats_lock);
 }
 

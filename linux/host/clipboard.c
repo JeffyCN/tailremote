@@ -225,17 +225,6 @@ int tr_clipboard_json_get_string(const char *json, const char *key,
 
 /* ---------- worker ---------- */
 
-/* Xlib's default error handler exits the process; a clipboard owner must
- * survive normal X races (a requestor window can die before our reply,
- * which is just a BadWindow). Log once per error and keep going. */
-static int clip_xerror(Display *dpy, XErrorEvent *ev) {
-    char buf[128];
-    XGetErrorText(dpy, ev->error_code, buf, sizeof(buf));
-    fprintf(stderr, "[clip] X error (ignored): code=%d major=%d %s\n",
-            ev->error_code, (int)ev->request_code, buf);
-    return 0;
-}
-
 typedef struct {
     Display *dpy;
     Window win;
@@ -244,6 +233,7 @@ typedef struct {
     Atom string;
     Atom targets;
     Atom plain_utf8;
+    Atom incr;
     Atom prop;
     Window last_owner;
     /* in-flight external read */
@@ -400,7 +390,6 @@ static void *worker_main(void *arg) {
     g_clip.supported = dpy ? 1 : 0;
     pthread_mutex_unlock(&g_clip.mu);
     if (!dpy) return NULL;
-    XSetErrorHandler(clip_xerror);
 
     x.dpy = dpy;
     x.win = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), -10, -10, 1, 1, 0, 0, 0);
@@ -409,6 +398,7 @@ static void *worker_main(void *arg) {
     x.string = XA_STRING;
     x.targets = XInternAtom(dpy, "TARGETS", False);
     x.plain_utf8 = XInternAtom(dpy, "text/plain;charset=UTF-8", False);
+    x.incr = XInternAtom(dpy, "INCR", False);
     x.prop = XInternAtom(dpy, "TR_CLIPBOARD_DATA", False);
     x.last_owner = XGetSelectionOwner(dpy, x.clipboard);
 
@@ -450,7 +440,7 @@ static void *worker_main(void *arg) {
                     XGetWindowProperty(dpy, x.win, x.prop, 0, 1 << 20, True,
                                        AnyPropertyType, &type, &fmt, &nitems, &rest, &data);
                 }
-                if (type != None && nitems > 0 && data) {
+                if (type != None && type != x.incr && nitems > 0 && data) {
                     finish_read_ok(&x, type, data, (size_t)nitems);
                 } else {
                     finish_read_fail(&x);

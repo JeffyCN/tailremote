@@ -247,12 +247,22 @@ static void tr_sleep_wakeable_us(tr_media *m, uint64_t wait_us) {
  * which would take the whole host down when a capture target window is
  * destroyed between geometry query and grab. Our handler records the error;
  * capture paths reset it, XSync, and skip the frame when set. */
-static volatile int tr_xerr_flag = 0;
+static _Thread_local int tr_xerr_flag = 0;
 
 static int tr_xerror_handler(Display *dpy, XErrorEvent *ev) {
     (void)dpy; (void)ev;
     tr_xerr_flag = 1;
     return 0;
+}
+
+static pthread_once_t tr_xerr_once = PTHREAD_ONCE_INIT;
+
+static void tr_xerr_install_once(void) {
+    XSetErrorHandler(tr_xerror_handler);
+}
+
+void tr_media_install_xerror_handler(void) {
+    pthread_once(&tr_xerr_once, tr_xerr_install_once);
 }
 
 /* Parse a window selector string. Returns:
@@ -564,7 +574,7 @@ static int tr_open_display(tr_media *m, int initial_active) {
     m->ptr_inited = 0;
     m->have_no_damage_hash = 0;
 
-    XSetErrorHandler(tr_xerror_handler);
+    tr_media_install_xerror_handler();
 
     if (m->cfg.capture_window && m->cfg.capture_window[0]) {
         Window id = None;

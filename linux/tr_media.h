@@ -127,6 +127,7 @@ int tr_media_get_capture_info(tr_media *m, tr_media_capture_info *info);
 int tr_media_probe_capture_info(tr_media *m, tr_media_capture_info *info, int timeout_ms);
 
 /* Stats / introspection */
+void tr_media_install_xerror_handler(void);
 int tr_media_get_geometry(tr_media *m, int *w, int *h, int *dpi);
 uint64_t tr_media_frames_captured(tr_media *m);
 uint64_t tr_media_frames_encoded(tr_media *m);

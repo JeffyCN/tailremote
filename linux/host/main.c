@@ -7,6 +7,7 @@
 #include "x11_text.h"
 #include "tailrtc.h"
 
+#include <X11/Xlib.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -165,7 +166,16 @@ struct app_s {
 
     /* Pending cursor-embedded notification for newly opened "input" channel */
     uint64_t pending_cursor_embedded_gen;
+
+    /* Heap scratch buffers for serial HTTP thread (musl 128 KB stack safe) */
+    char *http_buf_a;
+    char *http_buf_b;
+
+    /* Set by restart_soon() so systemd Restart=on-failure restarts cleanly */
+    volatile int restart_requested;
 };
+
+static void json_escape(const char *in, char *out, size_t cap);
 
 static app_t g_app;
 
@@ -275,6 +285,12 @@ static int write_state_file(const app_t *app, pid_t pid) {
     (void)fchmod(tfd, 0600);
     FILE *f = fdopen(tfd, "w");
     if (!f) { close(tfd); unlink(tmp); return -1; }
+    char esc_tok[256], esc_disp[128], esc_web[1024], esc_bind[128], esc_xauth[1200];
+    json_escape(app->token, esc_tok, sizeof(esc_tok));
+    json_escape(app->display_name, esc_disp, sizeof(esc_disp));
+    json_escape(app->web_root, esc_web, sizeof(esc_web));
+    json_escape(app->bind_addr, esc_bind, sizeof(esc_bind));
+    json_escape(app->xauth_path, esc_xauth, sizeof(esc_xauth));
     fprintf(f,
             "{\n"
             "  \"pid\": %d,\n"
@@ -286,8 +302,8 @@ static int write_state_file(const app_t *app, pid_t pid) {
             "  \"xauthority\": \"%s\",\n"
             "  \"version\": \"%s\"\n"
             "}\n",
-            (int)pid, (unsigned)app->port, app->token, app->display_name,
-            app->web_root, app->bind_addr, app->xauth_path, TR_HOST_VERSION);
+            (int)pid, (unsigned)app->port, esc_tok, esc_disp,
+            esc_web, esc_bind, esc_xauth, TR_HOST_VERSION);
     fclose(f);
     if (rename(tmp, app->state_path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -1638,9 +1654,11 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             /* F-03: read tailrtc stats strictly under app->rtc_mu */
             tailrtc_stats_t st;
             snapshot_rtc_stats(app, &st);
+            char esc_sid[256];
+            json_escape(sid, esc_sid, sizeof(esc_sid));
             snprintf(body_buf, body_buf_cap,
                 "{\"ok\":true,\"id\":\"%s\",\"framesSent\":%llu,\"framesEncoded\":%llu,\"bytesSent\":%llu,\"packetsSent\":%llu,\"rttMs\":%.2f,\"connected\":%s}",
-                sid,
+                esc_sid,
                 (unsigned long long)st.frames_sent,
                 (unsigned long long)(app->media ? tr_media_frames_encoded(app->media) : 0),
                 (unsigned long long)st.bytes_sent,
@@ -1652,9 +1670,15 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
 
         if ((strcmp(action, "audio") == 0 || strcmp(action, "stream") == 0) && strcmp(req->method, "POST") == 0) {
             /* stream: accept no-op; audio: may carry SDP renegotiation (F-03 / F-24) */
-            char sdp[65536]; sdp[0] = '\0';
+            char *sdp = app->http_buf_a;
+            char *answer = app->http_buf_b;
+            if (!sdp || !answer) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}");
+                resp->status=500; resp->body=body_buf; resp->body_len=strlen(body_buf); return;
+            }
+            sdp[0] = '\0';
             if (req->body_len > 0 && (strstr(req->content_type, "application/json") != NULL || req->body[0] == '{')) {
-                json_get_string(req->body, "sdp", sdp, sizeof(sdp));
+                json_get_string(req->body, "sdp", sdp, 65536u);
             }
             if (sdp[0] == '\0') {
                 /* no SDP: just acknowledge (stream change / no-op) */
@@ -1662,7 +1686,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 resp->status = 200; resp->content_type = "application/json; charset=utf-8"; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
             const char *ips[32]; char ipbuf2[32][64]; size_t nip2 = collect_host_ips(app, ips, ipbuf2, 32);
-            char answer[65536]; memset(answer,0,sizeof(answer));
+            memset(answer, 0, 65536u);
 
             int has_rtc = 0;
             int bad_sid = 0;
@@ -1676,7 +1700,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 pthread_mutex_lock(&app->rtc_mu);
                 if (app->rtc) {
                     has_rtc = 1;
-                    rc = tailrtc_renegotiate_offer(app->rtc, sdp, ips, nip2, answer, sizeof(answer));
+                    rc = tailrtc_renegotiate_offer(app->rtc, sdp, ips, nip2, answer, 65536u);
                 }
                 pthread_mutex_unlock(&app->rtc_mu);
                 if (has_rtc && rc == 0) {
@@ -1741,9 +1765,11 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         memset(&ci, 0, sizeof(ci));
         ci.target_available = 1;
         if (app->media) (void)tr_media_get_capture_info(app->media, &ci);
+        char esc_target[256];
+        json_escape(ci.target, esc_target, sizeof(esc_target));
         snprintf(body_buf, body_buf_cap,
                  "{\"mode\":\"%s\",\"target\":\"%s\",\"rect\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d},\"target_available\":%s,\"probe\":\"%s\"}",
-                 ci.mode == 1 ? "window" : "desktop", ci.target,
+                 ci.mode == 1 ? "window" : "desktop", esc_target,
                  ci.x, ci.y, ci.w, ci.h,
                  ci.target_available ? "true" : "false",
                  ci.probe_rc == -2 ? "timeout" : "ok");
@@ -1790,9 +1816,11 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         memset(&ci, 0, sizeof(ci));
         ci.target_available = 1;
         if (app->media) (void)tr_media_get_capture_info(app->media, &ci);
+        char esc_target[256];
+        json_escape(ci.target, esc_target, sizeof(esc_target));
         snprintf(body_buf, body_buf_cap,
                  "{\"mode\":\"%s\",\"target\":\"%s\",\"rect\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d},\"target_available\":%s,\"probe\":\"%s\"}",
-                 ci.mode == 1 ? "window" : "desktop", ci.target,
+                 ci.mode == 1 ? "window" : "desktop", esc_target,
                  ci.x, ci.y, ci.w, ci.h,
                  ci.target_available ? "true" : "false",
                  ci.probe_rc == -2 ? "timeout" : "ok");
@@ -1902,9 +1930,13 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                          "{\"error\":\"clipboard file transfer is not supported on this host\",\"code\":\"files_unsupported\"}");
                 resp->status = 400; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
-            char cb_text[65536];
+            char *cb_text = app->http_buf_a;
+            if (!cb_text) {
+                snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}");
+                resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
+            }
             char cb_html[8];
-            int has_text = (tr_clipboard_json_get_string(req->body, "text", cb_text, sizeof(cb_text)) == 0);
+            int has_text = (tr_clipboard_json_get_string(req->body, "text", cb_text, 65536u) == 0);
             int has_html = (tr_clipboard_json_get_string(req->body, "html", cb_html, sizeof(cb_html)) == 0);
             if (!has_text && !has_html) {
                 snprintf(body_buf, body_buf_cap, "{\"error\":\"Expected clipboard text, html, or files\"}");
@@ -1941,15 +1973,20 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             resp->status = 405; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
         /* extract SDP */
-        char sdp[65536];
+        char *sdp = app->http_buf_a;
+        char *answer = app->http_buf_b;
+        if (!sdp || !answer) {
+            snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}");
+            resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
+        }
         sdp[0] = '\0';
         if (req->body_len > 0 && (strstr(req->content_type, "application/json") != NULL || req->body[0] == '{')) {
-            if (json_get_string(req->body, "sdp", sdp, sizeof(sdp)) != 0) {
+            if (json_get_string(req->body, "sdp", sdp, 65536u) != 0) {
                 snprintf(body_buf, body_buf_cap, "{\"error\":\"missing sdp\"}");
                 resp->status = 400; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
         } else {
-            size_t n = req->body_len < sizeof(sdp)-1 ? req->body_len : sizeof(sdp)-1;
+            size_t n = req->body_len < 65535u ? req->body_len : 65535u;
             memcpy(sdp, req->body, n); sdp[n] = '\0';
         }
         if (sdp[0] == '\0') {
@@ -1959,8 +1996,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
 
         const char *ips[32]; char ipbuf3[32][64];
         size_t nip = collect_host_ips(app, ips, ipbuf3, 32);
-        char answer[65536];
-        memset(answer, 0, sizeof(answer));
+        memset(answer, 0, 65536u);
         char session_id_resp[64] = {0};
 
         pthread_mutex_lock(&app->mu);
@@ -2002,7 +2038,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         pthread_mutex_lock(&app->rtc_mu);
         if (app->rtc) {
             has_rtc_inst = 1;
-            rc = tailrtc_handle_offer(app->rtc, sdp, ips, nip, answer, sizeof(answer));
+            rc = tailrtc_handle_offer(app->rtc, sdp, ips, nip, answer, 65536u);
         } else {
             has_rtc_inst = 0;
         }
@@ -2076,7 +2112,9 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
 
     /* Unknown /api path: return JSON 404 (not static 404) */
     if (strncmp(path, "/api/", 5) == 0) {
-        snprintf(body_buf, body_buf_cap, "{\"error\":\"not found\",\"code\":\"not_found\",\"path\":\"%s\"}", path);
+        char esc_path[1024];
+        json_escape(path, esc_path, sizeof(esc_path));
+        snprintf(body_buf, body_buf_cap, "{\"error\":\"not found\",\"code\":\"not_found\",\"path\":\"%s\"}", esc_path);
         resp->status = 404;
         resp->content_type = "application/json; charset=utf-8";
         resp->body = body_buf;
@@ -2511,7 +2549,9 @@ static int settings_save(int w, int h) {
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
     if (g_capture_window[0]) {
-        fprintf(f, "{\"width\":%d,\"height\":%d,\"captureWindow\":\"%s\"}\n", w, h, g_capture_window);
+        char esc_cw[256];
+        json_escape(g_capture_window, esc_cw, sizeof(esc_cw));
+        fprintf(f, "{\"width\":%d,\"height\":%d,\"captureWindow\":\"%s\"}\n", w, h, esc_cw);
     } else {
         fprintf(f, "{\"width\":%d,\"height\":%d}\n", w, h);
     }
@@ -2531,6 +2571,7 @@ static int settings_save_capture(const char *selector) {
 static void *restart_soon(void *arg) {
     (void)arg;
     sleep(1);
+    g_app.restart_requested = 1;
     g_app.running = 0;
     return NULL;
 }
@@ -2539,6 +2580,16 @@ static int run_server(app_t *app, int foreground, int json_out) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
+    XInitThreads();
+    tr_media_install_xerror_handler();
+
+    app->http_buf_a = (char *)malloc(65536u);
+    app->http_buf_b = (char *)malloc(65536u);
+    if (!app->http_buf_a || !app->http_buf_b) {
+        free(app->http_buf_a); app->http_buf_a = NULL;
+        free(app->http_buf_b); app->http_buf_b = NULL;
+        return 1;
+    }
 
     app->connect_timeout_ms = env_timeout_ms("TRLINUX_CONNECT_TIMEOUT_MS", 20000ull, 1000ull, 60000ull);
     app->disc_timeout_ms = env_timeout_ms("TRLINUX_DISC_TIMEOUT_MS", 5000ull, 500ull, 30000ull);
@@ -2756,8 +2807,10 @@ static int run_server(app_t *app, int foreground, int json_out) {
     session_stop(app->session_pid); app->session_pid = 0;
     xvfb_stop(app);
     remove_state_file(app->state_path);
-    app_log("stopped cleanly");
-    return 0;
+    free(app->http_buf_a); app->http_buf_a = NULL;
+    free(app->http_buf_b); app->http_buf_b = NULL;
+    app_log("stopped cleanly%s", app->restart_requested ? " (restart requested)" : "");
+    return app->restart_requested ? 75 : 0;
 }
 
 static int cidr_spec_has_prefix0(const char *spec) {

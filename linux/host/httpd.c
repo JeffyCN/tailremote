@@ -26,6 +26,9 @@ typedef struct {
     uint32_t mask; /* host byte order */
 } tr_cidr_t;
 
+#define TR_HTTPD_READ_BUF_CAP 16384u
+#define TR_HTTPD_RESP_BUF_CAP 65536u
+
 struct tr_httpd {
     tr_httpd_config cfg;
     int listen_fd;
@@ -34,6 +37,10 @@ struct tr_httpd {
     uint16_t bound_port;
     tr_cidr_t cidrs[TR_MAX_CIDRS];
     size_t cidr_count;
+    /* Heap scratch buffers reused across serial connections (musl 128 KB stack safe) */
+    tr_http_req *req_buf;
+    char *read_buf;
+    char *resp_buf;
 };
 
 static int parse_cidrs(const char *spec, tr_cidr_t *out, size_t cap, size_t *count_out) {
@@ -264,16 +271,15 @@ static int req_has_valid_token(const tr_http_req *req, const char *token) {
     return 0;
 }
 
-static int read_request(int fd, tr_http_req *req, const char *remote_ip) {
+static int read_request(int fd, tr_http_req *req, char *buf, size_t buf_cap, const char *remote_ip) {
     memset(req, 0, sizeof(*req));
     if (remote_ip) {
         strncpy(req->remote_ip, remote_ip, sizeof(req->remote_ip) - 1);
     }
-    char buf[16384];
     size_t used = 0;
     size_t header_end = (size_t)-1;
-    while (used < sizeof(buf) - 1) {
-        ssize_t n = recv(fd, buf + used, sizeof(buf) - 1 - used, 0);
+    while (used < buf_cap - 1u) {
+        ssize_t n = recv(fd, buf + used, buf_cap - 1u - used, 0);
         if (n < 0) { if (errno == EINTR) continue; return -1; }
         if (n == 0) break;
         used += (size_t)n;
@@ -426,12 +432,13 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    tr_http_req req;
-    int rr = read_request(fd, &req, remote_ip);
+    tr_http_req *req_p = h->req_buf;
+    if (!req_p || !h->read_buf || !h->resp_buf) return;
+    int rr = read_request(fd, req_p, h->read_buf, TR_HTTPD_READ_BUF_CAP, remote_ip);
     if (rr == -2) { send_simple(fd, 413, "application/json", "{\"error\":\"too large\"}", 21, NULL); return; }
     if (rr != 0) { return; }
 
-    const char *path = req.path;
+    const char *path = req_p->path;
     int is_status = (strcmp(path, "/status") == 0 || strcmp(path, "/api/status") == 0);
     int is_offer = (strcmp(path, "/offer") == 0 || strcmp(path, "/api/offer") == 0);
     int is_auth = (strcmp(path, "/api/auth") == 0);
@@ -449,21 +456,21 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
         }
         char expect_host[128];
         snprintf(expect_host, sizeof(expect_host), "%s:%u", local_ip, (unsigned)local_port);
-        if (req.host[0] == '\0' || strcmp(req.host, expect_host) != 0) {
+        if (req_p->host[0] == '\0' || strcmp(req_p->host, expect_host) != 0) {
             const char *body = "{\"error\":\"forbidden\",\"code\":\"bad_host\"}";
             send_simple(fd, 403, "application/json; charset=utf-8", body, strlen(body), NULL);
             return;
         }
-        int is_get_head = (strcmp(req.method, "GET") == 0 || strcmp(req.method, "HEAD") == 0);
-        if (req.sec_fetch_site[0] && strcmp(req.sec_fetch_site, "cross-site") == 0) {
+        int is_get_head = (strcmp(req_p->method, "GET") == 0 || strcmp(req_p->method, "HEAD") == 0);
+        if (req_p->sec_fetch_site[0] && strcmp(req_p->sec_fetch_site, "cross-site") == 0) {
             const char *body = "{\"error\":\"forbidden\",\"code\":\"bad_origin\"}";
             send_simple(fd, 403, "application/json; charset=utf-8", body, strlen(body), NULL);
             return;
         }
-        if (!is_get_head && req.origin[0]) {
+        if (!is_get_head && req_p->origin[0]) {
             char expect_origin[160];
             snprintf(expect_origin, sizeof(expect_origin), "http://%s", expect_host);
-            if (strcmp(req.origin, expect_origin) != 0) {
+            if (strcmp(req_p->origin, expect_origin) != 0) {
                 const char *body = "{\"error\":\"forbidden\",\"code\":\"bad_origin\"}";
                 send_simple(fd, 403, "application/json; charset=utf-8", body, strlen(body), NULL);
                 return;
@@ -475,14 +482,14 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
 
     /* POST /api/auth compatibility for upstream viewer token prompt (the
      * only endpoint exempt from token auth in token mode). */
-    if (is_auth && strcmp(req.method, "POST") == 0) {
+    if (is_auth && strcmp(req_p->method, "POST") == 0) {
         if (!h->cfg.token || !h->cfg.token[0]) {
             const char *ok_body = "{\"ok\":true}";
             send_simple(fd, 200, "application/json; charset=utf-8", ok_body, strlen(ok_body), NULL);
             return;
         }
         char tok[256] = {0};
-        const char *p = strstr(req.body, "\"token\"");
+        const char *p = strstr(req_p->body, "\"token\"");
         if (p) {
             p = strchr(p + 7, ':');
             if (p) {
@@ -516,7 +523,7 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
     char cookie_hdr[512]; cookie_hdr[0] = '\0';
     if (h->cfg.token && h->cfg.token[0]) {
         char qtok[256];
-        if (find_query_param(req.query, "token", qtok, sizeof(qtok)) && token_match(h->cfg.token, qtok)) {
+        if (find_query_param(req_p->query, "token", qtok, sizeof(qtok)) && token_match(h->cfg.token, qtok)) {
             snprintf(cookie_hdr, sizeof(cookie_hdr),
                      "Set-Cookie: tr_token=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
                      h->cfg.token);
@@ -530,7 +537,7 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
      * handled in accept_thread and is not an auth response. */
     int protected_path = is_api || is_status || is_offer;
     if (protected_path) {
-        if (!req_has_valid_token(&req, h->cfg.token)) {
+        if (!req_has_valid_token(req_p, h->cfg.token)) {
             const char *body = "{\"error\":\"unauthorized\",\"code\":\"unauthorized\",\"authRequired\":true}";
             send_simple(fd, 401, "application/json; charset=utf-8", body, strlen(body), NULL);
             return;
@@ -538,7 +545,7 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
     }
 
     if (is_status || is_offer || is_api) {
-        char body_buf[65536];
+        char *body_buf = h->resp_buf;
         char hdr_buf[512];
         body_buf[0] = '\0'; hdr_buf[0] = '\0';
         tr_http_resp resp;
@@ -548,9 +555,9 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
         resp.body = body_buf;
         resp.body_len = 0;
         if (h->cfg.handler) {
-            h->cfg.handler(h->cfg.user, &req, &resp, body_buf, sizeof(body_buf), hdr_buf, sizeof(hdr_buf));
+            h->cfg.handler(h->cfg.user, req_p, &resp, body_buf, TR_HTTPD_RESP_BUF_CAP, hdr_buf, sizeof(hdr_buf));
         } else {
-            snprintf(body_buf, sizeof(body_buf), "{\"error\":\"no handler\"}");
+            snprintf(body_buf, TR_HTTPD_RESP_BUF_CAP, "{\"error\":\"no handler\"}");
             resp.status = 500;
             resp.body = body_buf;
             resp.body_len = strlen(body_buf);
@@ -570,11 +577,11 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
         return;
     }
 
-    if (strcmp(req.method, "GET") != 0 && strcmp(req.method, "HEAD") != 0) {
+    if (strcmp(req_p->method, "GET") != 0 && strcmp(req_p->method, "HEAD") != 0) {
         send_simple(fd, 405, "application/json", "{\"error\":\"method not allowed\"}", 30, NULL);
         return;
     }
-    if (!serve_static(fd, &req, h->cfg.web_root, cookie_hdr[0] ? cookie_hdr : NULL)) {
+    if (!serve_static(fd, req_p, h->cfg.web_root, cookie_hdr[0] ? cookie_hdr : NULL)) {
         send_simple(fd, 404, "text/plain; charset=utf-8", "not found", 9, NULL);
     }
 }
@@ -624,6 +631,16 @@ tr_httpd *tr_httpd_create(const tr_httpd_config *cfg) {
             free(h);
             return NULL;
         }
+    }
+    h->req_buf = (tr_http_req *)calloc(1, sizeof(*h->req_buf));
+    h->read_buf = (char *)malloc(TR_HTTPD_READ_BUF_CAP);
+    h->resp_buf = (char *)malloc(TR_HTTPD_RESP_BUF_CAP);
+    if (!h->req_buf || !h->read_buf || !h->resp_buf) {
+        free(h->req_buf);
+        free(h->read_buf);
+        free(h->resp_buf);
+        free(h);
+        return NULL;
     }
     return h;
 }
@@ -693,6 +710,9 @@ void tr_httpd_stop(tr_httpd *h) {
 void tr_httpd_destroy(tr_httpd *h) {
     if (!h) return;
     if (h->running) tr_httpd_stop(h);
+    free(h->req_buf);
+    free(h->read_buf);
+    free(h->resp_buf);
     free(h);
 }
 

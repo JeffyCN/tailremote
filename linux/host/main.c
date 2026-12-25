@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "httpd.h"
 #include "tr_media.h"
+#include "tr_tile.h"
 #include "tr_audio.h"
 #include "clipboard.h"
 #include "x11_text.h"
@@ -31,6 +32,12 @@
 #ifndef TR_HOST_VERSION
 #define TR_HOST_VERSION "0.2.0-linux-merged"
 #endif
+
+typedef enum {
+    TR_STREAM_CFG_H264 = 0,
+    TR_STREAM_CFG_TILES = 1,
+    TR_STREAM_CFG_H264_ONLY = 2
+} tr_stream_cfg_mode_t;
 
 typedef struct app_s app_t;
 
@@ -164,8 +171,9 @@ struct app_s {
     float wheel_acc_x;
     float wheel_acc_y;
 
-    /* Pending cursor-embedded notification for newly opened "input" channel */
+    /* Pending cursor-embedded notification for opted-in web clients */
     uint64_t pending_cursor_embedded_gen;
+    int client_wants_cursor_msg;
 
     /* Heap scratch buffers for serial HTTP thread (musl 128 KB stack safe) */
     char *http_buf_a;
@@ -173,7 +181,79 @@ struct app_s {
 
     /* Set by restart_soon() so systemd Restart=on-failure restarts cleanly */
     volatile int restart_requested;
+
+    /* Compressed-frame (tiles) stream configuration & runtime state */
+    tr_stream_cfg_mode_t default_stream_cfg;
+    int tile_baked_cursor_cli;
+    int active_stream_mode; /* tr_media_out_mode_t (atomic) */
+    uint64_t tiles_state_gen; /* atomic packed ((uint32_t)gen << 32) | TR_TILES_ST_* */
+    uint64_t tiles_dc_open_gen;
+    uint64_t tiles_small_mtu_gen;
+    uint64_t tiles_conn_ms;
+    uint32_t tiles_last_sent_seq;
+    uint64_t tiles_acked_gen_seq; /* atomic packed ((uint32_t)gen << 32) | acked_seq */
+    uint64_t tiles_frames_sent;
+    uint64_t tiles_packets_sent;
+    uint64_t tiles_bytes_sent;
+    uint64_t tiles_fallback_count;
+    int tiles_bp_active;
+    uint64_t tiles_bp_since_ms;
+    uint64_t tiles_last_bp_burst_ms;
+    uint32_t tiles_bp_burst_count;
+    uint64_t tiles_rgb565_until_ms;
+    uint64_t tiles_tack_stall_since_ms;
+    uint32_t tiles_tack_stall_acked;
+    int tiles_tack_reset_tried;
+    int tiles_data_saver;
+    int tiles_show_cursor;
 };
+
+#define TR_TILE_MIN_PEER_MSG_SIZE 20480u
+#define TR_TILES_ST_IDLE     0u
+#define TR_TILES_ST_PENDING  1u
+#define TR_TILES_ST_ACTIVE   2u
+#define TR_TILES_ST_FALLBACK 3u
+
+static inline uint64_t tiles_pack_u64(uint64_t gen, uint32_t val) {
+    return (((uint64_t)(uint32_t)gen) << 32) | (uint64_t)val;
+}
+
+static inline void tiles_ack_reset(app_t *app, uint64_t gen) {
+    __atomic_store_n(&app->tiles_acked_gen_seq, tiles_pack_u64(gen, 0u), __ATOMIC_RELEASE);
+}
+
+static inline void tiles_ack_advance(app_t *app, uint64_t gen, uint32_t ack_seq) {
+    uint32_t gtag = (uint32_t)gen;
+    uint64_t cur = __atomic_load_n(&app->tiles_acked_gen_seq, __ATOMIC_ACQUIRE);
+    while ((uint32_t)(cur >> 32) == gtag && (int32_t)(ack_seq - (uint32_t)cur) > 0) {
+        uint64_t desired = tiles_pack_u64(gen, ack_seq);
+        if (__atomic_compare_exchange_n(&app->tiles_acked_gen_seq, &cur, desired,
+                                        1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+}
+
+static inline uint32_t tiles_ack_get(app_t *app, uint64_t gen) {
+    uint64_t cur = __atomic_load_n(&app->tiles_acked_gen_seq, __ATOMIC_ACQUIRE);
+    return ((uint32_t)(cur >> 32) == (uint32_t)gen) ? (uint32_t)cur : 0u;
+}
+
+static inline void tiles_state_set(app_t *app, uint64_t gen, uint32_t st) {
+    __atomic_store_n(&app->tiles_state_gen, tiles_pack_u64(gen, st), __ATOMIC_RELEASE);
+}
+
+static inline int tiles_state_cas(app_t *app, uint64_t gen, uint32_t expected_st, uint32_t new_st) {
+    uint64_t exp = tiles_pack_u64(gen, expected_st);
+    uint64_t des = tiles_pack_u64(gen, new_st);
+    return __atomic_compare_exchange_n(&app->tiles_state_gen, &exp, des,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+static inline uint32_t tiles_state_get(app_t *app, uint64_t gen) {
+    uint64_t cur = __atomic_load_n(&app->tiles_state_gen, __ATOMIC_ACQUIRE);
+    return ((uint32_t)(cur >> 32) == (uint32_t)gen) ? (uint32_t)cur : TR_TILES_ST_IDLE;
+}
 
 static void json_escape(const char *in, char *out, size_t cap);
 
@@ -737,14 +817,52 @@ static void on_target_bitrate(void *ud, uint32_t bps) {
     rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
 
+static int parse_stream_cfg_mode(const char *s, tr_stream_cfg_mode_t *out) {
+    if (!s || !s[0] || !out) return -1;
+    if (strcmp(s, "h264") == 0) { *out = TR_STREAM_CFG_H264; return 0; }
+    if (strcmp(s, "tiles") == 0) { *out = TR_STREAM_CFG_TILES; return 0; }
+    if (strcmp(s, "h264-only") == 0) { *out = TR_STREAM_CFG_H264_ONLY; return 0; }
+    return -1;
+}
+
+static tr_media_out_mode_t resolve_offer_stream_mode(tr_stream_cfg_mode_t cfg, const char *req_mode) {
+    if (cfg == TR_STREAM_CFG_H264_ONLY) return TR_MEDIA_OUT_H264;
+    if (!req_mode || !req_mode[0]) return TR_MEDIA_OUT_H264; /* Legacy clients without streamMode */
+    if (strcmp(req_mode, "tiles") == 0) return TR_MEDIA_OUT_TILES;
+    if (strcmp(req_mode, "h264") == 0) return TR_MEDIA_OUT_H264;
+    if (strcmp(req_mode, "auto") == 0) {
+        return (cfg == TR_STREAM_CFG_TILES) ? TR_MEDIA_OUT_TILES : TR_MEDIA_OUT_H264;
+    }
+    return TR_MEDIA_OUT_H264;
+}
+
 static void on_dc_open(void *ud, const char *label) {
     uint64_t gen = 0;
     app_t *app = rtc_cb_enter(ud, &gen);
     if (!app) return;
     __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
     app_log("datachannel open: %s (gen=%llu)", label ? label : "(null)", (unsigned long long)gen);
-    if (label && strcmp(label, "input") == 0) {
-        __atomic_store_n(&app->pending_cursor_embedded_gen, gen, __ATOMIC_RELEASE);
+    if (label && strcmp(label, "tiles") == 0) {
+        if (!tiles_state_cas(app, gen, TR_TILES_ST_PENDING, TR_TILES_ST_ACTIVE)) {
+            app_log("ignoring tiles datachannel open (gen=%llu state=%u)",
+                    (unsigned long long)gen, (unsigned)tiles_state_get(app, gen));
+            rtc_cb_leave((rtc_cb_ctx_t *)ud);
+            return;
+        }
+        __atomic_store_n(&app->tiles_dc_open_gen, gen, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->tiles_last_sent_seq, 0u, __ATOMIC_RELEASE);
+        tiles_ack_reset(app, gen);
+        __atomic_store_n(&app->tiles_bp_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->tiles_bp_since_ms, 0ull, __ATOMIC_RELEASE);
+        if (app->media &&
+            __atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) == TR_MEDIA_OUT_TILES) {
+            tr_media_reset_tile_session(app->media);
+            tr_media_notify_send_ready(app->media);
+        }
+    } else if (label && strcmp(label, "input") == 0) {
+        if (__atomic_load_n(&app->client_wants_cursor_msg, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&app->pending_cursor_embedded_gen, gen, __ATOMIC_RELEASE);
+        }
     }
     rtc_cb_leave((rtc_cb_ctx_t *)ud);
 }
@@ -960,6 +1078,20 @@ static double json_get_number(const char *json, const char *key, double defv) {
     return strtod(p, NULL);
 }
 
+static int json_get_bool(const char *json, const char *key, int defv) {
+    char pat[128];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return defv;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return defv;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) return 1;
+    if (strncmp(p, "false", 5) == 0) return 0;
+    return defv;
+}
+
 static void handle_input_json(app_t *app, const char *msg, size_t len) {
     if (!app->input && !app->x11) return;
     char type[64] = {0};
@@ -1167,6 +1299,15 @@ static void on_dc_message(void *ud, const uint8_t *data, size_t len) {
     app_t *app = rtc_cb_enter(ud, &gen);
     if (!app) return;
     if (data && len > 0 && __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE) != gen) {
+        /* Lock-free TACK fast path (8 bytes: "TACK" + frame_seq LE) */
+        uint32_t ack_seq = 0;
+        if (len == 8u && tr_tile_parse_tack(data, len, &ack_seq) == 0) {
+            tiles_ack_advance(app, gen, ack_seq);
+            __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
+            if (app->media) tr_media_notify_send_ready(app->media);
+            rtc_cb_leave((rtc_cb_ctx_t *)ud);
+            return;
+        }
         __atomic_store_n(&app->last_rtc_ok_ms, now_ms(), __ATOMIC_RELEASE);
         if (len == 16u && memcmp(data, "request-keyframe", 16u) == 0) {
             if (app->media) tr_media_request_keyframe(app->media);
@@ -1177,6 +1318,167 @@ static void on_dc_message(void *ud, const uint8_t *data, size_t len) {
         }
     }
     rtc_cb_leave((rtc_cb_ctx_t *)ud);
+}
+
+static int on_tile_packet(void *user, const uint8_t *pkt, size_t pkt_len,
+                          int is_keyframe, uint32_t frame_seq,
+                          uint16_t pkt_idx, uint16_t pkt_cnt) {
+    app_t *app = (app_t *)user;
+    if (!app || !pkt || pkt_len == 0) return -1;
+    if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return -2;
+    if (__atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) != TR_MEDIA_OUT_TILES) {
+        return -2;
+    }
+
+    int rc = -2;
+    uint64_t send_gen = 0;
+    pthread_mutex_lock(&app->rtc_mu);
+    uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+    uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
+    if (app->rtc &&
+        __atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE) &&
+        app->rtc_gen == agen &&
+        dgen != agen) {
+        send_gen = agen;
+        rc = tailrtc_send_datachannel_binary(app->rtc, "tiles", pkt, pkt_len);
+    }
+    pthread_mutex_unlock(&app->rtc_mu);
+
+    if (rc == 0) {
+        uint64_t now = now_ms();
+        __atomic_fetch_add(&app->tiles_packets_sent, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&app->tiles_bytes_sent, (uint64_t)pkt_len, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&app->bytes_in, (uint64_t)pkt_len, __ATOMIC_RELAXED);
+        __atomic_store_n(&app->last_rtc_ok_ms, now, __ATOMIC_RELEASE);
+        if ((uint32_t)pkt_idx + 1u == (uint32_t)pkt_cnt) {
+            __atomic_store_n(&app->tiles_last_sent_seq, frame_seq, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&app->tiles_frames_sent, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&app->frames_in, 1, __ATOMIC_RELAXED);
+            if (is_keyframe && __atomic_load_n(&app->connected_gen, __ATOMIC_ACQUIRE) == send_gen) {
+                __atomic_store_n(&app->sent_video_gen, send_gen, __ATOMIC_RELEASE);
+                uint64_t expected_p = send_gen;
+                (void)__atomic_compare_exchange_n(&app->pending_idr_gen, &expected_p, 0,
+                                                  0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    return rc;
+}
+
+static int can_send_tiles(void *user, int *out_want_rgb565, uint32_t *out_pkt_cap) {
+    app_t *app = (app_t *)user;
+    if (out_pkt_cap) *out_pkt_cap = (uint32_t)TR_TILE_DEFAULT_PKT_CAP;
+    if (out_want_rgb565) *out_want_rgb565 = 0;
+    if (!app) return 0;
+    if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) != TR_MEDIA_OUT_TILES) return 0;
+
+    uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+    if (agen == 0 ||
+        tiles_state_get(app, agen) != TR_TILES_ST_ACTIVE ||
+        __atomic_load_n(&app->tiles_dc_open_gen, __ATOMIC_ACQUIRE) != agen) {
+        return 0;
+    }
+
+    size_t buffered = 0;
+    size_t max_msg = TR_TILE_DEFAULT_PKT_CAP;
+    int has_rtc = 0;
+    if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+        uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
+        if (app->rtc && app->rtc_gen == agen && dgen != agen) {
+            has_rtc = 1;
+            buffered = tailrtc_datachannel_buffered_bytes(app->rtc);
+            max_msg = tailrtc_datachannel_max_message_size(app->rtc);
+        }
+        pthread_mutex_unlock(&app->rtc_mu);
+    } else {
+        return 0;
+    }
+    if (!has_rtc) return 0;
+
+    if (max_msg > 0 && max_msg < TR_TILE_MIN_PEER_MSG_SIZE) {
+        __atomic_store_n(&app->tiles_small_mtu_gen, agen, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    if (out_pkt_cap) {
+        size_t cap = (max_msg > 0 && max_msg < TR_TILE_DEFAULT_PKT_CAP)
+                     ? max_msg : TR_TILE_DEFAULT_PKT_CAP;
+        *out_pkt_cap = (uint32_t)cap;
+    }
+
+    uint64_t now = now_ms();
+
+    /* SCTP buffered bytes watermark hysteresis (256 KiB pause / 128 KiB resume) */
+    int bp = __atomic_load_n(&app->tiles_bp_active, __ATOMIC_ACQUIRE);
+    if (bp) {
+        if (buffered <= 131072u) {
+            __atomic_store_n(&app->tiles_bp_active, 0, __ATOMIC_RELEASE);
+            bp = 0;
+        }
+    } else {
+        if (buffered >= 262144u) {
+            __atomic_store_n(&app->tiles_bp_active, 1, __ATOMIC_RELEASE);
+            bp = 1;
+            uint64_t last_b = __atomic_load_n(&app->tiles_last_bp_burst_ms, __ATOMIC_ACQUIRE);
+            if (last_b > 0 && now >= last_b && (now - last_b) <= 500ull) {
+                uint32_t cnt = __atomic_add_fetch(&app->tiles_bp_burst_count, 1u, __ATOMIC_ACQ_REL);
+                if (cnt >= 3u) {
+                    __atomic_store_n(&app->tiles_rgb565_until_ms, now + 2000ull, __ATOMIC_RELEASE);
+                }
+            } else {
+                __atomic_store_n(&app->tiles_last_bp_burst_ms, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&app->tiles_bp_burst_count, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (bp) return 0;
+
+    /* TACK in-flight window (max 2 unacked frames, 250ms deadlock release) */
+    uint32_t last_sent = __atomic_load_n(&app->tiles_last_sent_seq, __ATOMIC_ACQUIRE);
+    uint32_t acked = tiles_ack_get(app, agen);
+    uint32_t inflight = (uint32_t)(last_sent - acked);
+    if (inflight >= 2u) {
+        uint64_t since = __atomic_load_n(&app->tiles_bp_since_ms, __ATOMIC_ACQUIRE);
+        if (since == 0) {
+            __atomic_store_n(&app->tiles_bp_since_ms, now, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if (now >= since && (now - since) < 250ull) {
+            return 0;
+        }
+        /* Deadlock release: permit one frame and re-arm 250ms timer */
+        __atomic_store_n(&app->tiles_bp_since_ms, now, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&app->tiles_bp_since_ms, 0ull, __ATOMIC_RELEASE);
+    }
+
+    if (out_want_rgb565) {
+        int ds = __atomic_load_n(&app->tiles_data_saver, __ATOMIC_ACQUIRE);
+        uint64_t until = __atomic_load_n(&app->tiles_rgb565_until_ms, __ATOMIC_ACQUIRE);
+        *out_want_rgb565 = (ds || (until > 0 && now < until)) ? 1 : 0;
+    }
+    return 1;
+}
+
+static void on_cursor_shape(void *user, const char *css_cursor) {
+    app_t *app = (app_t *)user;
+    if (!app || !css_cursor || !css_cursor[0]) return;
+    if (!__atomic_load_n(&app->media_active_flag, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) != TR_MEDIA_OUT_TILES) return;
+
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "{\"type\":\"cursor-shape\",\"cursor\":\"%s\"}", css_cursor);
+    if (n <= 0 || (size_t)n >= sizeof(msg)) return;
+
+    if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+        uint64_t agen = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+        uint64_t dgen = __atomic_load_n(&app->pending_disc_gen, __ATOMIC_ACQUIRE);
+        if (app->rtc && app->rtc_gen == agen && dgen != agen) {
+            (void)tailrtc_send_datachannel(app->rtc, msg, (size_t)n);
+        }
+        pthread_mutex_unlock(&app->rtc_mu);
+    }
 }
 
 static void on_media_frame(void *user, const tr_media_frame *f) {
@@ -1452,15 +1754,33 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
     const char *conn_state = st.connected ? "connected" : (have_offer_snap ? "connecting" : "disconnected");
     const char *ice_state = st.ice_connected ? "connected" : (have_offer_snap ? "checking" : "new");
 
+    int tile_supported = (app->default_stream_cfg != TR_STREAM_CFG_H264_ONLY);
+    const char *default_stream_mode = (app->default_stream_cfg == TR_STREAM_CFG_TILES) ? "tiles" : "h264";
+    int active_mode_val = __atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE);
+    const char *active_stream_mode = (have_offer_snap && active_mode_val == TR_MEDIA_OUT_TILES) ? "tiles" : "h264";
+    const char *enc_name = (have_offer_snap && active_mode_val == TR_MEDIA_OUT_TILES) ? "tiles" : "x264";
+    uint64_t tile_frames_sent = __atomic_load_n(&app->tiles_frames_sent, __ATOMIC_RELAXED);
+    uint64_t tile_pkts_sent = __atomic_load_n(&app->tiles_packets_sent, __ATOMIC_RELAXED);
+    uint64_t tile_bytes_sent = __atomic_load_n(&app->tiles_bytes_sent, __ATOMIC_RELAXED);
+    uint64_t cur_gen_snap = __atomic_load_n(&app->active_rtc_gen, __ATOMIC_ACQUIRE);
+    uint32_t tile_acked_seq = tiles_ack_get(app, cur_gen_snap);
+    uint32_t tile_last_sent = __atomic_load_n(&app->tiles_last_sent_seq, __ATOMIC_RELAXED);
+    uint32_t tile_unacked = (active_mode_val == TR_MEDIA_OUT_TILES && have_offer_snap)
+                            ? (uint32_t)(tile_last_sent - tile_acked_seq) : 0u;
+    uint64_t tile_fallback_cnt = __atomic_load_n(&app->tiles_fallback_count, __ATOMIC_RELAXED);
+    int tile_bp_active = __atomic_load_n(&app->tiles_bp_active, __ATOMIC_RELAXED);
+
     char sessions_json[1024];
     if (have_offer_snap && session_id_snap[0]) {
         snprintf(sessions_json, sizeof(sessions_json),
             "[{\"id\":\"%s\",\"direct\":true,\"connectionState\":\"%s\",\"iceState\":\"%s\","
-            "\"width\":%d,\"height\":%d,\"fps\":30,\"framesEncoded\":%llu,"
-            "\"encoder\":\"x264\",\"capture\":\"xshm\",\"colorConvert\":\"swscale\","
+            "\"width\":%d,\"height\":%d,\"fps\":%d,\"framesEncoded\":%llu,"
+            "\"encoder\":\"%s\",\"capture\":\"xshm\",\"colorConvert\":\"swscale\","
             "\"displayId\":\"DISPLAY1\",\"connected\":%s}]",
             session_id_snap, conn_state, ice_state,
-            sw, sh, (unsigned long long)frames_encoded,
+            sw, sh, (active_mode_val == TR_MEDIA_OUT_TILES ? 60 : 30),
+            (unsigned long long)frames_encoded,
+            enc_name,
             st.connected ? "true" : "false");
     } else {
         snprintf(sessions_json, sizeof(sessions_json), "[]");
@@ -1539,7 +1859,17 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         "\"media_active\":%s,"
         "\"damage\":%s,"
         "\"frames_captured\":%llu,"
-        "\"frames_encoded\":%llu"
+        "\"frames_encoded\":%llu,"
+        "\"tileStreamSupported\":%s,"
+        "\"defaultStreamMode\":\"%s\","
+        "\"activeStreamMode\":\"%s\","
+        "\"tileFramesSent\":%llu,"
+        "\"tilePacketsSent\":%llu,"
+        "\"tileBytesSent\":%llu,"
+        "\"tileAckedSeq\":%u,"
+        "\"tileFallbackCount\":%llu,"
+        "\"tileBackpressureActive\":%s,"
+        "\"tileUnackedFrames\":%u"
         "}",
         esc_host,
         sw, sh, sw, sh,
@@ -1582,7 +1912,17 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         media_active ? "true" : "false",
         have_damage ? "true" : "false",
         (unsigned long long)frames_captured,
-        (unsigned long long)frames_encoded
+        (unsigned long long)frames_encoded,
+        tile_supported ? "true" : "false",
+        default_stream_mode,
+        active_stream_mode,
+        (unsigned long long)tile_frames_sent,
+        (unsigned long long)tile_pkts_sent,
+        (unsigned long long)tile_bytes_sent,
+        (unsigned)tile_acked_seq,
+        (unsigned long long)tile_fallback_cnt,
+        tile_bp_active ? "true" : "false",
+        (unsigned)tile_unacked
     );
 }
 
@@ -1681,7 +2021,18 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 json_get_string(req->body, "sdp", sdp, 65536u);
             }
             if (sdp[0] == '\0') {
-                /* no SDP: just acknowledge (stream change / no-op) */
+                /* no SDP: apply optional stream parameters (fps / dataSaver) for tiles/h264 */
+                if (strcmp(action, "stream") == 0 && req->body_len > 0 && req->body[0] == '{') {
+                    double req_fps = json_get_number(req->body, "fps", 0.0);
+                    if (req_fps >= 5.0 && req_fps <= 120.0 && app->media) {
+                        tr_media_set_tile_fps(app->media, (int)req_fps);
+                    }
+                    if (strstr(req->body, "\"maxBitrateMbps\"") != NULL) {
+                        double req_mbps = json_get_number(req->body, "maxBitrateMbps", 0.0);
+                        int ds = (req_mbps > 0.0 && req_mbps <= 4.0) ? 1 : 0;
+                        __atomic_store_n(&app->tiles_data_saver, ds, __ATOMIC_RELEASE);
+                    }
+                }
                 snprintf(body_buf, body_buf_cap, "{\"ok\":true,\"applied\":true}");
                 resp->status = 200; resp->content_type = "application/json; charset=utf-8"; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
@@ -1972,9 +2323,13 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             snprintf(body_buf, body_buf_cap, "{\"error\":\"method not allowed\"}");
             resp->status = 405; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
-        /* extract SDP */
+        /* extract SDP and optional streamMode/showCursor/fps/maxBitrateMbps */
         char *sdp = app->http_buf_a;
         char *answer = app->http_buf_b;
+        char req_stream_mode[32] = {0};
+        int req_show_cursor = 0;
+        int req_fps = 0;
+        int req_data_saver = 0;
         if (!sdp || !answer) {
             snprintf(body_buf, body_buf_cap, "{\"error\":\"oom\"}");
             resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
@@ -1985,6 +2340,12 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                 snprintf(body_buf, body_buf_cap, "{\"error\":\"missing sdp\"}");
                 resp->status = 400; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
             }
+            (void)json_get_string(req->body, "streamMode", req_stream_mode, sizeof(req_stream_mode));
+            req_show_cursor = json_get_bool(req->body, "showCursor", 0);
+            double fps_v = json_get_number(req->body, "fps", 0.0);
+            if (fps_v >= 5.0 && fps_v <= 120.0) req_fps = (int)fps_v;
+            double mbps_v = json_get_number(req->body, "maxBitrateMbps", 0.0);
+            if (mbps_v > 0.0 && mbps_v <= 4.0) req_data_saver = 1;
         } else {
             size_t n = req->body_len < 65535u ? req->body_len : 65535u;
             memcpy(sdp, req->body, n); sdp[n] = '\0';
@@ -1993,6 +2354,8 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             snprintf(body_buf, body_buf_cap, "{\"error\":\"empty sdp\"}");
             resp->status = 400; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
+        tr_media_out_mode_t negotiated_mode =
+            resolve_offer_stream_mode(app->default_stream_cfg, req_stream_mode);
 
         const char *ips[32]; char ipbuf3[32][64];
         size_t nip = collect_host_ips(app, ips, ipbuf3, 32);
@@ -2059,6 +2422,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
                      (unsigned)getpid(), (unsigned)app->port, (unsigned)app->session_seq);
             snprintf(session_id_resp, sizeof(session_id_resp), "%s", app->session_id);
             app->last_error[0] = '\0';
+            __atomic_store_n(&app->client_wants_cursor_msg, req_stream_mode[0] != '\0' ? 1 : 0, __ATOMIC_RELEASE);
             __atomic_store_n(&app->pending_cursor_embedded_gen, 0ull, __ATOMIC_RELEASE);
             pthread_mutex_lock(&app->input_mu);
             app->has_pointer_seq = 0;
@@ -2066,8 +2430,32 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             app->wheel_acc_x = 0.0f;
             app->wheel_acc_y = 0.0f;
             pthread_mutex_unlock(&app->input_mu);
+            __atomic_store_n(&app->active_stream_mode, (int)negotiated_mode, __ATOMIC_RELEASE);
+            tiles_state_set(app, cur_gen,
+                            negotiated_mode == TR_MEDIA_OUT_TILES ? TR_TILES_ST_PENDING : TR_TILES_ST_IDLE);
+            __atomic_store_n(&app->tiles_dc_open_gen, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_small_mtu_gen, 0ull, __ATOMIC_RELEASE);
+            app->tiles_conn_ms = 0;
+            app->tiles_tack_stall_since_ms = 0;
+            app->tiles_tack_stall_acked = 0;
+            app->tiles_tack_reset_tried = 0;
+            __atomic_store_n(&app->tiles_last_sent_seq, 0u, __ATOMIC_RELEASE);
+            tiles_ack_reset(app, cur_gen);
+            __atomic_store_n(&app->tiles_bp_active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_bp_since_ms, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_last_bp_burst_ms, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_bp_burst_count, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_rgb565_until_ms, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_data_saver, req_data_saver, __ATOMIC_RELEASE);
+            __atomic_store_n(&app->tiles_show_cursor, req_show_cursor, __ATOMIC_RELEASE);
             __atomic_store_n(&app->media_active_flag, 1, __ATOMIC_RELEASE);
             if (app->media) {
+                tr_media_set_out_mode(app->media, negotiated_mode);
+                tr_media_set_tile_baked_cursor(app->media, (app->tile_baked_cursor_cli || req_show_cursor) ? 1 : 0);
+                tr_media_set_tile_fps(app->media, req_fps > 0 ? req_fps : (req_data_saver ? 30 : 60));
+                if (negotiated_mode == TR_MEDIA_OUT_TILES) {
+                    tr_media_reset_tile_session(app->media);
+                }
                 tr_media_set_active(app->media, 1);
                 tr_media_request_keyframe(app->media);
             }
@@ -2075,6 +2463,7 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
         } else {
             /* Invalid SDP / offer negotiation failed: revert to PAUSED_IDLE and install clean rtc */
             snprintf(app->last_error, sizeof(app->last_error), "handle_offer rc=%d", rc);
+            __atomic_store_n(&app->active_stream_mode, (int)TR_MEDIA_OUT_H264, __ATOMIC_RELEASE);
             __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&app->pending_idr_gen, 0, __ATOMIC_RELEASE);
             if (app->media) tr_media_set_active(app->media, 0);
@@ -2094,9 +2483,12 @@ static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
             resp->status = 500; resp->body = body_buf; resp->body_len = strlen(body_buf); return;
         }
         json_escape(answer, escaped, strlen(answer) * 2 + 64);
-        size_t need = strlen(escaped) + 64;
+        size_t need = strlen(escaped) + 128;
         if (need < body_buf_cap) {
-            snprintf(body_buf, body_buf_cap, "{\"type\":\"answer\",\"sdp\":\"%s\",\"sessionID\":\"%s\"}", escaped, session_id_resp);
+            const char *mode_str = (negotiated_mode == TR_MEDIA_OUT_TILES) ? "tiles" : "h264";
+            snprintf(body_buf, body_buf_cap,
+                     "{\"type\":\"answer\",\"sdp\":\"%s\",\"sessionID\":\"%s\",\"streamMode\":\"%s\"}",
+                     escaped, session_id_resp, mode_str);
             free(escaped);
             resp->status = 200;
             resp->content_type = "application/json; charset=utf-8";
@@ -2133,11 +2525,13 @@ static void usage(void) {
     fprintf(stderr,
         "trlinux - TailRemote Linux host (module 3)\n"
         "Usage:\n"
-        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground] [--capture-window SELECTOR]\n"
+        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground] [--capture-window SELECTOR] [--stream-mode h264|tiles|h264-only] [--tile-baked-cursor]\n"
         "  trlinux status [--json] [--state PATH]\n"
         "  trlinux stop [--json] [--state PATH]\n"
         "    --capture-window SELECTOR : capture region = target window content bounds\n"
-        "      (\"active\", \"0x<id>\"/\"<dec>\", \"title:SUB\"; omit = full desktop)\n");
+        "      (\"active\", \"0x<id>\"/\"<dec>\", \"title:SUB\"; omit = full desktop)\n"
+        "    --stream-mode MODE        : default stream transport (h264, tiles, h264-only; env TRLINUX_STREAM_MODE)\n"
+        "    --tile-baked-cursor       : bake XFixes cursor into tile pixels instead of CSS cursor sync\n");
 }
 
 static const char *get_arg(int argc, char **argv, const char *name) {
@@ -2358,12 +2752,18 @@ static void session_housekeeping_tick(app_t *app) {
                 }
             }
 
-            /* 6) Notify browser whether cursor pixels are embedded in video stream */
+            /* 6) Notify browser whether cursor pixels are embedded in stream */
             if (!do_hibernate &&
                 __atomic_load_n(&app->pending_cursor_embedded_gen, __ATOMIC_ACQUIRE) == cur_gen) {
-                const char *cmsg = app->xvfb_started_by_us
-                    ? "{\"type\":\"cursor-embedded\",\"embedded\":false}"
-                    : "{\"type\":\"cursor-embedded\",\"embedded\":true}";
+                int in_tiles =
+                    (__atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) == TR_MEDIA_OUT_TILES);
+                int embedded = in_tiles
+                    ? (app->tile_baked_cursor_cli ||
+                       __atomic_load_n(&app->tiles_show_cursor, __ATOMIC_ACQUIRE))
+                    : 1;
+                const char *cmsg = embedded
+                    ? "{\"type\":\"cursor-embedded\",\"embedded\":true}"
+                    : "{\"type\":\"cursor-embedded\",\"embedded\":false}";
                 if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
                     if (app->rtc && app->rtc_gen == cur_gen) {
                         if (tailrtc_send_datachannel(app->rtc, cmsg, strlen(cmsg)) == 0) {
@@ -2373,6 +2773,76 @@ static void session_housekeeping_tick(app_t *app) {
                     pthread_mutex_unlock(&app->rtc_mu);
                 }
             }
+
+            /* 6b) Tiles mode per-gen fallback state machine (timeout / small MTU / TACK stall) */
+            if (!do_hibernate &&
+                __atomic_load_n(&app->active_stream_mode, __ATOMIC_ACQUIRE) == TR_MEDIA_OUT_TILES) {
+                uint32_t tst = tiles_state_get(app, cur_gen);
+                const char *fb_reason = NULL;
+                if (__atomic_load_n(&app->tiles_small_mtu_gen, __ATOMIC_ACQUIRE) == cur_gen) {
+                    fb_reason = "peer max-message-size < 20480";
+                } else if (tst == TR_TILES_ST_PENDING && ever_conn) {
+                    if (app->tiles_conn_ms == 0) {
+                        app->tiles_conn_ms = now;
+                    } else if (now > app->tiles_conn_ms && (now - app->tiles_conn_ms) >= 2000ull) {
+                        fb_reason = "tiles datachannel open timeout (>2000ms)";
+                    }
+                } else if (tst == TR_TILES_ST_ACTIVE) {
+                    uint32_t lsent = __atomic_load_n(&app->tiles_last_sent_seq, __ATOMIC_ACQUIRE);
+                    uint32_t acked = tiles_ack_get(app, cur_gen);
+                    uint32_t unacked = (uint32_t)(lsent - acked);
+                    if (unacked >= 2u) {
+                        if (app->tiles_tack_stall_since_ms == 0 ||
+                            app->tiles_tack_stall_acked != acked) {
+                            app->tiles_tack_stall_since_ms = now;
+                            app->tiles_tack_stall_acked = acked;
+                            app->tiles_tack_reset_tried = 0;
+                        } else if (now > app->tiles_tack_stall_since_ms) {
+                            uint64_t stall_ms = now - app->tiles_tack_stall_since_ms;
+                            if (stall_ms >= 5000ull && !app->tiles_tack_reset_tried) {
+                                app->tiles_tack_reset_tried = 1;
+                                app_log("tiles TACK stalled (%llums, unacked=%u, gen=%llu); resetting tile session",
+                                        (unsigned long long)stall_ms, (unsigned)unacked,
+                                        (unsigned long long)cur_gen);
+                                if (app->media) {
+                                    tr_media_reset_tile_session(app->media);
+                                    tr_media_request_keyframe(app->media);
+                                    tr_media_notify_send_ready(app->media);
+                                }
+                            } else if (stall_ms >= 10000ull) {
+                                fb_reason = "tiles TACK stalled >10000ms";
+                            }
+                        }
+                    } else {
+                        app->tiles_tack_stall_since_ms = 0;
+                        app->tiles_tack_reset_tried = 0;
+                    }
+                }
+
+                if (fb_reason &&
+                    (tiles_state_cas(app, cur_gen, TR_TILES_ST_PENDING, TR_TILES_ST_FALLBACK) ||
+                     tiles_state_cas(app, cur_gen, TR_TILES_ST_ACTIVE, TR_TILES_ST_FALLBACK))) {
+                    app_log("%s (gen=%llu); falling back to h264",
+                            fb_reason, (unsigned long long)cur_gen);
+                    __atomic_fetch_add(&app->tiles_fallback_count, 1, __ATOMIC_RELAXED);
+                    __atomic_store_n(&app->active_stream_mode, (int)TR_MEDIA_OUT_H264, __ATOMIC_RELEASE);
+                    __atomic_store_n(&app->tiles_dc_open_gen, 0ull, __ATOMIC_RELEASE);
+                    if (app->media) {
+                        tr_media_set_out_mode(app->media, TR_MEDIA_OUT_H264);
+                        tr_media_request_keyframe(app->media);
+                    }
+                    if (__atomic_load_n(&app->client_wants_cursor_msg, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&app->pending_cursor_embedded_gen, cur_gen, __ATOMIC_RELEASE);
+                    }
+                    const char *fb = "{\"type\":\"stream-mode\",\"mode\":\"h264\"}";
+                    if (pthread_mutex_trylock(&app->rtc_mu) == 0) {
+                        if (app->rtc && app->rtc_gen == cur_gen) {
+                            (void)tailrtc_send_datachannel(app->rtc, fb, strlen(fb));
+                        }
+                        pthread_mutex_unlock(&app->rtc_mu);
+                    }
+                }
+            }
         }
     }
 
@@ -2380,6 +2850,19 @@ static void session_housekeeping_tick(app_t *app) {
         app_log("session %s cleanup (%s)", app->session_id[0] ? app->session_id : "-", reason ? reason : "cleanup");
         __atomic_store_n(&app->media_active_flag, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&app->pending_idr_gen, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->active_stream_mode, (int)TR_MEDIA_OUT_H264, __ATOMIC_RELEASE);
+        tiles_state_set(app, 0ull, TR_TILES_ST_IDLE);
+        __atomic_store_n(&app->tiles_dc_open_gen, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->tiles_small_mtu_gen, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->pending_cursor_embedded_gen, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->tiles_last_sent_seq, 0u, __ATOMIC_RELEASE);
+        tiles_ack_reset(app, 0ull);
+        __atomic_store_n(&app->tiles_bp_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&app->tiles_bp_since_ms, 0ull, __ATOMIC_RELEASE);
+        app->tiles_conn_ms = 0;
+        app->tiles_tack_stall_since_ms = 0;
+        app->tiles_tack_stall_acked = 0;
+        app->tiles_tack_reset_tried = 0;
         /* Stop capture & encode first so encode thread stops contending on rtc_mu */
         if (app->media) tr_media_set_active(app->media, 0);
         release_x11_modifiers_safe(app);
@@ -2652,8 +3135,14 @@ static int run_server(app_t *app, int foreground, int json_out) {
     mcfg.keyint_sec = 2;
     mcfg.capture_window = g_capture_window[0] ? g_capture_window : NULL;
     mcfg.on_frame = on_media_frame;
+    mcfg.on_tile_packet = on_tile_packet;
+    mcfg.can_send_tiles = can_send_tiles;
+    mcfg.on_cursor_shape = on_cursor_shape;
     mcfg.on_log = on_media_log;
     mcfg.user = app;
+    mcfg.out_mode = TR_MEDIA_OUT_H264;
+    mcfg.tile_fps = 60;
+    mcfg.tile_baked_cursor = app->tile_baked_cursor_cli;
     mcfg.start_paused = 1;
     mcfg.skip_clean_frames = 1;
     mcfg.idle_keepalive_ms = 1000;
@@ -2692,7 +3181,6 @@ static int run_server(app_t *app, int foreground, int json_out) {
     if (!app->httpd || tr_httpd_start(app->httpd) != 0) {
         fprintf(stderr, "httpd start failed on %s:%u\n", app->bind_addr, (unsigned)app->port);
         if (app->httpd) { tr_httpd_destroy(app->httpd); app->httpd = NULL; }
-        tr_media_destroy(app->media); app->media = NULL;
         pthread_mutex_lock(&app->rtc_mu);
         tailrtc_t *ertc = app->rtc; rtc_cb_ctx_t *ectx = app->rtc_ctx;
         app->rtc = NULL; app->rtc_ctx = NULL; app->rtc_gen = 0;
@@ -2700,6 +3188,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (ertc) tailrtc_destroy(ertc);
         if (ectx) rtc_cb_leave(ectx);
         drain_rtc_retire_queue(app, 1);
+        tr_media_destroy(app->media); app->media = NULL;
         input_worker_stop(app);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
@@ -2714,7 +3203,6 @@ static int run_server(app_t *app, int foreground, int json_out) {
     if (tr_media_start(app->media) != 0) {
         fprintf(stderr, "tr_media_start failed\n");
         tr_httpd_stop(app->httpd); tr_httpd_destroy(app->httpd); app->httpd = NULL;
-        tr_media_destroy(app->media); app->media = NULL;
         pthread_mutex_lock(&app->rtc_mu);
         tailrtc_t *ertc = app->rtc; rtc_cb_ctx_t *ectx = app->rtc_ctx;
         app->rtc = NULL; app->rtc_ctx = NULL; app->rtc_gen = 0;
@@ -2722,6 +3210,7 @@ static int run_server(app_t *app, int foreground, int json_out) {
         if (ertc) tailrtc_destroy(ertc);
         if (ectx) rtc_cb_leave(ectx);
         drain_rtc_retire_queue(app, 1);
+        tr_media_destroy(app->media); app->media = NULL;
         input_worker_stop(app);
         if (app->input) { tr_input_close(app->input); app->input = NULL; }
         if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
@@ -2785,8 +3274,9 @@ static int run_server(app_t *app, int foreground, int json_out) {
     pthread_mutex_unlock(&app->mu);
     tr_httpd_stop(app->httpd);
     tr_httpd_destroy(app->httpd); app->httpd = NULL;
-    tr_media_destroy(app->media); app->media = NULL;
 
+    /* Join all TailRTC I/O threads before freeing app->media so DC callbacks
+     * (TACK / request-keyframe / tiles open) can never dereference freed media. */
     tailrtc_t *final_rtc = NULL;
     rtc_cb_ctx_t *final_ctx = NULL;
     pthread_mutex_lock(&app->rtc_mu);
@@ -2799,6 +3289,8 @@ static int run_server(app_t *app, int foreground, int json_out) {
     if (final_rtc) tailrtc_destroy(final_rtc);
     if (final_ctx) rtc_cb_leave(final_ctx);
     drain_rtc_retire_queue(app, 1);
+
+    tr_media_destroy(app->media); app->media = NULL;
 
     input_worker_stop(app);
     if (app->x11) { x11_text_close(app->x11); app->x11 = NULL; }
@@ -2846,6 +3338,9 @@ static int do_start(int argc, char **argv) {
     const char *allow_cidr_s = get_arg(argc, argv, "--allow-cidr");
     const char *session_s = get_arg(argc, argv, "--session");
     const char *capture_window_s = get_arg(argc, argv, "--capture-window");
+    const char *stream_mode_s = get_arg(argc, argv, "--stream-mode");
+    int tile_baked_cursor = !has_flag(argc, argv, "--no-tile-baked-cursor");
+    if (has_flag(argc, argv, "--tile-baked-cursor")) tile_baked_cursor = 1;
     int no_token = has_flag(argc, argv, "--no-token");
 
     app_t *app = &g_app;
@@ -2856,6 +3351,24 @@ static int do_start(int argc, char **argv) {
     pthread_mutex_init(&app->input_mu, NULL);
     pthread_mutex_init(&app->input_q_mu, NULL);
     pthread_cond_init(&app->input_q_cv, NULL);
+    app->default_stream_cfg = TR_STREAM_CFG_H264;
+    app->tile_baked_cursor_cli = tile_baked_cursor;
+    {
+        const char *mode_val = stream_mode_s;
+        if (!mode_val || !mode_val[0]) {
+            mode_val = getenv("TRLINUX_STREAM_MODE");
+        }
+        if (mode_val && mode_val[0]) {
+            if (parse_stream_cfg_mode(mode_val, &app->default_stream_cfg) != 0) {
+                if (json_out) {
+                    printf("{\"ok\":false,\"error\":\"invalid --stream-mode (expected h264, tiles, or h264-only)\"}\n");
+                } else {
+                    fprintf(stderr, "ERROR: invalid --stream-mode '%s' (expected h264, tiles, or h264-only)\n", mode_val);
+                }
+                return 2;
+            }
+        }
+    }
     app->port = port_s ? (uint16_t)atoi(port_s) : 18989;
     strncpy(app->bind_addr, bind_s ? bind_s : "127.0.0.1", sizeof(app->bind_addr)-1);
     strncpy(app->display_name, display_s ? display_s : ":97", sizeof(app->display_name)-1);

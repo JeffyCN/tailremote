@@ -412,6 +412,18 @@ void tailrtc_sctp_tick(tailrtc_sctp_t *sctp, uint64_t now_ms);
 /* Thread-safe enqueue for user UTF-8 string messages (drains on I/O thread). */
 int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len);
 
+/* Thread-safe enqueue for binary messages on a named open DataChannel stream. */
+int tailrtc_sctp_enqueue_binary(tailrtc_sctp_t *sctp,
+                                const char *label,
+                                const uint8_t *data,
+                                size_t len);
+
+/* Thread-safe queued + unsent + in-flight SCTP byte count. */
+size_t tailrtc_sctp_buffered_bytes(const tailrtc_sctp_t *sctp);
+
+/* Thread-safe check whether a named DataChannel stream is open. */
+int tailrtc_sctp_is_stream_open(const tailrtc_sctp_t *sctp, const char *label);
+
 /* Direct I/O-thread send of a message on a specific stream/PPID (used for DCEP & tests). */
 int tailrtc_sctp_send_message(tailrtc_sctp_t *sctp,
                               uint16_t stream_id,

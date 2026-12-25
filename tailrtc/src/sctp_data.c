@@ -2,6 +2,12 @@
 
 #include <string.h>
 
+static inline void sctp_sync_tx_metrics(tailrtc_sctp_t *sctp)
+{
+    atomic_store_explicit(&sctp->flight_bytes_atomic, sctp->flight_bytes, memory_order_release);
+    atomic_store_explicit(&sctp->queued_chunk_bytes_atomic, sctp->queued_chunk_bytes, memory_order_release);
+}
+
 static void sctp_advance_in_ssn(tailrtc_sctp_t *sctp, uint16_t stream_id, uint16_t completed_ssn)
 {
     uint16_t *cur = &sctp->in_ssn[stream_id % SCTP_MAX_STREAMS];
@@ -123,7 +129,13 @@ void sctp_flush_tx(tailrtc_sctp_t *sctp, uint64_t now_ms)
         }
         c->sent = 1u;
         c->send_ms = now_ms;
+        if (sctp->queued_chunk_bytes >= c->len) {
+            sctp->queued_chunk_bytes -= c->len;
+        } else {
+            sctp->queued_chunk_bytes = 0u;
+        }
         sctp->flight_bytes += c->len;
+        sctp_sync_tx_metrics(sctp);
         sctp->tx_next_send++;
         if (!sctp->t3_active) {
             sctp->t3_active = 1;
@@ -182,10 +194,12 @@ int sctp_enqueue_chunks(tailrtc_sctp_t *sctp,
         c->miss_indications = 0u;
         c->send_ms = 0u;
         memcpy(c->data, data + off, clen);
+        sctp->queued_chunk_bytes += (uint32_t)clen;
         sctp->tx_head++;
         off += clen;
     }
 
+    sctp_sync_tx_metrics(sctp);
     sctp_flush_tx(sctp, now_ms);
     return 0;
 }
@@ -219,7 +233,13 @@ void sctp_drain_user_queue(tailrtc_sctp_t *sctp, uint64_t now_ms)
         if (desc.len == 0u) {
             sctp_tx_chunk_t *c = &sctp->tx_chunks[sctp->tx_head & SCTP_TX_MASK];
             c->tsn = sctp->next_tsn++;
-            c->ppid = (ppid == SCTP_PPID_STRING) ? SCTP_PPID_STRING_EMPTY : ppid;
+            if (ppid == SCTP_PPID_STRING) {
+                c->ppid = SCTP_PPID_STRING_EMPTY;
+            } else if (ppid == SCTP_PPID_BINARY) {
+                c->ppid = SCTP_PPID_BINARY_EMPTY;
+            } else {
+                c->ppid = ppid;
+            }
             c->stream_id = desc.stream_id;
             c->stream_seq = ssn;
             c->len = 1u;
@@ -229,6 +249,7 @@ void sctp_drain_user_queue(tailrtc_sctp_t *sctp, uint64_t now_ms)
             c->miss_indications = 0u;
             c->send_ms = 0u;
             c->data[0] = 0u;
+            sctp->queued_chunk_bytes += 1u;
             sctp->tx_head++;
         } else {
             uint32_t off = 0u;
@@ -257,6 +278,7 @@ void sctp_drain_user_queue(tailrtc_sctp_t *sctp, uint64_t now_ms)
                     memcpy(c->data, sctp->tx_msg_buf + bpos, first);
                     memcpy(c->data + first, sctp->tx_msg_buf, clen - first);
                 }
+                sctp->queued_chunk_bytes += clen;
                 sctp->tx_head++;
                 off += clen;
             }
@@ -264,8 +286,12 @@ void sctp_drain_user_queue(tailrtc_sctp_t *sctp, uint64_t now_ms)
 
         sctp->tx_buf_tail += desc.len;
         sctp->tx_msg_tail++;
+        atomic_store_explicit(&sctp->tx_buf_used_atomic,
+                              sctp->tx_buf_head - sctp->tx_buf_tail,
+                              memory_order_release);
         tailrtc_mutex_unlock(&sctp->tx_msg_lock);
 
+        sctp_sync_tx_metrics(sctp);
         sctp_flush_tx(sctp, now_ms);
     }
 }
@@ -287,7 +313,18 @@ static void sctp_dispatch_message(tailrtc_sctp_t *sctp,
                 memcpy(label, data + 12u, copy_n);
                 label[copy_n] = '\0';
 
-                if (strcmp(label, "mouse") != 0) {
+                if (stream_id < SCTP_MAX_STREAMS) {
+                    tailrtc_mutex_lock(&sctp->tx_msg_lock);
+                    size_t ln = copy_n < (sizeof(sctp->streams[stream_id].label) - 1u)
+                                    ? copy_n
+                                    : (sizeof(sctp->streams[stream_id].label) - 1u);
+                    memcpy(sctp->streams[stream_id].label, label, ln);
+                    sctp->streams[stream_id].label[ln] = '\0';
+                    atomic_store_explicit(&sctp->streams[stream_id].open, 1, memory_order_release);
+                    tailrtc_mutex_unlock(&sctp->tx_msg_lock);
+                }
+
+                if (strcmp(label, "mouse") != 0 && strcmp(label, "tiles") != 0) {
                     if (!atomic_load_explicit(&sctp->dc_open_atomic, memory_order_acquire) ||
                         strcmp(label, "input") == 0) {
                         atomic_store_explicit(&sctp->dc_stream_id_atomic, stream_id, memory_order_release);
@@ -746,6 +783,7 @@ void sctp_handle_sack(tailrtc_sctp_t *sctp,
         sctp->t3_expire_ms = now_ms + sctp->rto_ms;
     }
 
+    sctp_sync_tx_metrics(sctp);
     sctp_drain_user_queue(sctp, now_ms);
     sctp_flush_tx(sctp, now_ms);
 }

@@ -29,6 +29,8 @@ typedef struct endpoint_ctx_s {
 
     int msg_count;
     size_t last_msg_len;
+    uint16_t last_msg_stream_id;
+    uint32_t last_msg_ppid;
     uint8_t last_msg[TAILRTC_SCTP_MAX_MSG_SIZE];
     const uint8_t *expected_80k;
     int saw_80k;
@@ -37,6 +39,7 @@ typedef struct endpoint_ctx_s {
     int sentinel_after_80k;
     char ordered_log[16][16];
     int ordered_log_count;
+    uint16_t stream_msg_counts[64];
 } endpoint_ctx_t;
 
 typedef struct sctp_ep_s {
@@ -82,11 +85,14 @@ static void on_dc_open_cb(void *ctx, uint16_t stream_id, const char *label)
 static void on_dc_msg_cb(void *ctx, uint16_t stream_id, uint32_t ppid,
                          const uint8_t *data, size_t len)
 {
-    (void)stream_id;
-    (void)ppid;
     endpoint_ctx_t *ep = (endpoint_ctx_t *)ctx;
     ep->msg_count++;
     ep->last_msg_len = len;
+    ep->last_msg_stream_id = stream_id;
+    ep->last_msg_ppid = ppid;
+    if (stream_id < 64u) {
+        ep->stream_msg_counts[stream_id]++;
+    }
     if (len <= sizeof(ep->last_msg) && len > 0) {
         memcpy(ep->last_msg, data, len);
     }
@@ -1082,6 +1088,157 @@ static void test_pr_sctp_ooo_and_forward_tsn_edge_cases(void)
     }
 }
 
+static void send_dcep_open(tailrtc_sctp_t *cli, uint16_t stream_id,
+                           uint8_t chan_type, const char *label, uint64_t now_ms)
+{
+    size_t l = strlen(label);
+    uint8_t msg[12 + 64];
+    CHECK(l <= 64u);
+    memset(msg, 0, 12u + l);
+    msg[0] = 0x03u; /* DATA_CHANNEL_OPEN */
+    msg[1] = chan_type;
+    msg[8] = (uint8_t)((l >> 8) & 0xFFu);
+    msg[9] = (uint8_t)(l & 0xFFu);
+    memcpy(msg + 12u, label, l);
+    CHECK(tailrtc_sctp_send_message(cli, stream_id, 50u, msg, 12u + l, now_ms) == 0);
+}
+
+static void test_sctp_multistream_ssn_and_default_input_pin(void)
+{
+    sctp_ep_t cli, srv;
+    sctp_ep_init(&cli, 1);
+    sctp_ep_init(&srv, 0);
+    uint64_t now_ms = 2000ULL;
+
+    tailrtc_sctp_start(cli.sctp, now_ms);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
+    CHECK(tailrtc_sctp_is_established(cli.sctp) == 1);
+    CHECK(tailrtc_sctp_is_established(srv.sctp) == 1);
+
+    /* Open "tiles" (stream 4) FIRST to verify it never hijacks default text stream! */
+    send_dcep_open(cli.sctp, 4u, 0x00u, "tiles", now_ms);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 8);
+    CHECK(tailrtc_sctp_is_stream_open(srv.sctp, "tiles") == 1);
+    CHECK(tailrtc_sctp_is_dc_open(srv.sctp) == 0); /* default text stream still not open */
+
+    /* Open "input" (stream 0) and "mouse" (stream 2) */
+    send_dcep_open(cli.sctp, 0u, 0x00u, "input", now_ms);
+    send_dcep_open(cli.sctp, 2u, 0x81u, "mouse", now_ms);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
+    CHECK(tailrtc_sctp_is_dc_open(srv.sctp) == 1);
+    CHECK(tailrtc_sctp_is_stream_open(srv.sctp, "input") == 1);
+    CHECK(tailrtc_sctp_is_stream_open(srv.sctp, "mouse") == 1);
+
+    /* Verify "tiles" binary message lands on stream 4 with PPID=53 and independent SSN */
+    const uint8_t bin1[16] = {'T','R','T','F',1,3,0,1,0,1,1,0,1,0,0,0};
+    const uint8_t bin2[8] = {1,2,3,4,5,6,7,8};
+    CHECK(tailrtc_sctp_enqueue_binary(srv.sctp, "tiles", bin1, sizeof(bin1)) == 0);
+    CHECK(tailrtc_sctp_enqueue_text(srv.sctp, "{\"type\":\"ping\"}", 15u) == 0);
+    CHECK(tailrtc_sctp_enqueue_binary(srv.sctp, "tiles", bin2, sizeof(bin2)) == 0);
+
+    /* Reject oversized > 262 KiB binary message (MF-04) and unknown channel */
+    CHECK(tailrtc_sctp_enqueue_binary(srv.sctp, "tiles", bin1, TAILRTC_SCTP_MAX_MSG_SIZE + 1u) == -1);
+    CHECK(tailrtc_sctp_enqueue_binary(srv.sctp, "nonexistent", bin1, sizeof(bin1)) == -2);
+
+    /* Inspect wire DATA chunk SSNs before pumping to client */
+    tailrtc_sctp_tick(srv.sctp, now_ms);
+    uint16_t saw_s0_ssn = 0xFFFFu;
+    int saw_s4_count = 0;
+    uint16_t s4_ssns[4] = {0, 0, 0, 0};
+    for (uint32_t idx = srv.wire->tail; idx != srv.wire->head; idx++) {
+        pkt_slot_t *p = &srv.wire->pkts[idx % WIRE_CAP];
+        if (p->len >= 28u && p->data[12] == 0u) {
+            uint16_t sid = get_be16(p->data + 12u + 8u);
+            uint16_t ssn = get_be16(p->data + 12u + 10u);
+            uint32_t ppid = get_be32(p->data + 12u + 12u);
+            if (sid == 0u && ppid == 51u) {
+                saw_s0_ssn = ssn;
+            } else if (sid == 4u && ppid == 53u && saw_s4_count < 4) {
+                s4_ssns[saw_s4_count++] = ssn;
+            }
+        }
+    }
+    /* stream 0 had DCEP ACK (ssn 0) so first text msg is ssn 1; stream 4 had DCEP ACK (ssn 0) so binary msgs are ssn 1, 2 */
+    CHECK(saw_s0_ssn == 1u);
+    CHECK(saw_s4_count == 2);
+    CHECK(s4_ssns[0] == 1u && s4_ssns[1] == 2u);
+
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 12);
+    CHECK(cli.ctx->stream_msg_counts[0] == 1u);
+    CHECK(cli.ctx->stream_msg_counts[4] == 2u);
+    CHECK(cli.ctx->last_msg_stream_id == 4u);
+    CHECK(cli.ctx->last_msg_ppid == 53u);
+    CHECK(cli.ctx->last_msg_len == sizeof(bin2));
+    CHECK(memcmp(cli.ctx->last_msg, bin2, sizeof(bin2)) == 0);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 0u);
+
+    sctp_ep_destroy(&cli);
+    sctp_ep_destroy(&srv);
+}
+
+static void test_sctp_binary_backpressure_watermarks(void)
+{
+    sctp_ep_t cli, srv;
+    sctp_ep_init(&cli, 1);
+    sctp_ep_init(&srv, 0);
+    uint64_t now_ms = 3000ULL;
+
+    tailrtc_sctp_start(cli.sctp, now_ms);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
+    send_dcep_open(cli.sctp, 0u, 0x00u, "input", now_ms);
+    send_dcep_open(cli.sctp, 4u, 0x00u, "tiles", now_ms);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
+    CHECK(tailrtc_sctp_is_stream_open(srv.sctp, "input") == 1);
+    CHECK(tailrtc_sctp_is_stream_open(srv.sctp, "tiles") == 1);
+
+    /* Fill user ring without pumping SACKs -> triggers -3 leaving 64 KiB control headroom */
+    uint8_t *chunk = (uint8_t *)malloc(65536u);
+    CHECK(chunk != NULL);
+    memset(chunk, 0x5A, 65536u);
+
+    int queued = 0;
+    int hit_full = 0;
+    for (int i = 0; i < 20; i++) {
+        int rc = tailrtc_sctp_enqueue_binary(srv.sctp, "tiles", chunk, 65536u);
+        if (rc == 0) {
+            queued++;
+        } else {
+            CHECK(rc == -3);
+            hit_full = 1;
+            break;
+        }
+    }
+    CHECK(queued == 15); /* 15 * 64 KiB = 960 KiB, reserving 64 KiB for control text */
+    CHECK(hit_full == 1);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 983040u);
+
+    /* Control text messages MUST still succeed while binary tiles are saturated */
+    const char *ctrl_msg = "{\"type\":\"stream-mode\",\"mode\":\"h264\"}";
+    size_t ctrl_len = strlen(ctrl_msg);
+    CHECK(tailrtc_sctp_enqueue_text(srv.sctp, ctrl_msg, ctrl_len) == 0);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 983040u + ctrl_len);
+
+    /* Tick server once: moves chunks into tx_chunks and flight_bytes; buffered_bytes stays exact */
+    tailrtc_sctp_tick(srv.sctp, now_ms);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 983040u + ctrl_len);
+
+    /* Pump until peer SACKs everything -> buffered_bytes drains to 0 and enqueue succeeds again */
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 120);
+    CHECK(cli.ctx->stream_msg_counts[4] == 15u);
+    CHECK(cli.ctx->stream_msg_counts[0] == 1u);
+    CHECK(cli.ctx->last_msg_len == ctrl_len);
+    CHECK(memcmp(cli.ctx->last_msg, ctrl_msg, ctrl_len) == 0);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 0u);
+    CHECK(tailrtc_sctp_enqueue_binary(srv.sctp, "tiles", chunk, 4096u) == 0);
+    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 15);
+    CHECK(cli.ctx->stream_msg_counts[4] == 16u);
+    CHECK(tailrtc_sctp_buffered_bytes(srv.sctp) == 0u);
+
+    free(chunk);
+    sctp_ep_destroy(&cli);
+    sctp_ep_destroy(&srv);
+}
+
 int main(void)
 {
     test_crc32c();
@@ -1189,6 +1346,8 @@ int main(void)
     test_peer_max_message_size_enforcement();
     test_pr_sctp_and_dual_channel();
     test_pr_sctp_ooo_and_forward_tsn_edge_cases();
+    test_sctp_multistream_ssn_and_default_input_pin();
+    test_sctp_binary_backpressure_watermarks();
 
     printf("test_sctp: PASS\n");
     return 0;

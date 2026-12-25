@@ -196,6 +196,13 @@ tailrtc_sctp_t *tailrtc_sctp_create(const tailrtc_sctp_config_t *cfg)
     atomic_init(&sctp->established_atomic, 0);
     atomic_init(&sctp->dc_open_atomic, 0);
     atomic_init(&sctp->dc_stream_id_atomic, 0);
+    atomic_init(&sctp->flight_bytes_atomic, 0);
+    atomic_init(&sctp->queued_chunk_bytes_atomic, 0);
+    atomic_init(&sctp->tx_buf_used_atomic, 0);
+    for (size_t i = 0; i < SCTP_MAX_STREAMS; i++) {
+        atomic_init(&sctp->streams[i].open, 0);
+        sctp->streams[i].label[0] = '\0';
+    }
 
     if (sctp_random_bytes((uint8_t *)&sctp->local_vtag, sizeof(sctp->local_vtag)) != 0 ||
         sctp_random_bytes((uint8_t *)&sctp->local_init_tsn, sizeof(sctp->local_init_tsn)) != 0 ||
@@ -207,6 +214,31 @@ tailrtc_sctp_t *tailrtc_sctp_create(const tailrtc_sctp_config_t *cfg)
     sctp->next_tsn = sctp->local_init_tsn;
 
     return sctp;
+}
+
+static void sctp_reset_stream_state(tailrtc_sctp_t *sctp)
+{
+    tailrtc_mutex_lock(&sctp->tx_msg_lock);
+    for (size_t i = 0; i < SCTP_MAX_STREAMS; i++) {
+        atomic_store_explicit(&sctp->streams[i].open, 0, memory_order_release);
+        sctp->streams[i].label[0] = '\0';
+    }
+    sctp->tx_msg_head = 0u;
+    sctp->tx_msg_tail = 0u;
+    sctp->tx_buf_head = 0u;
+    sctp->tx_buf_tail = 0u;
+    atomic_store_explicit(&sctp->tx_buf_used_atomic, 0u, memory_order_release);
+    tailrtc_mutex_unlock(&sctp->tx_msg_lock);
+
+    memset(sctp->out_ssn, 0, sizeof(sctp->out_ssn));
+    memset(sctp->in_ssn, 0, sizeof(sctp->in_ssn));
+    sctp->tx_tail = 0u;
+    sctp->tx_next_send = 0u;
+    sctp->tx_head = 0u;
+    sctp->flight_bytes = 0u;
+    sctp->queued_chunk_bytes = 0u;
+    atomic_store_explicit(&sctp->flight_bytes_atomic, 0u, memory_order_release);
+    atomic_store_explicit(&sctp->queued_chunk_bytes_atomic, 0u, memory_order_release);
 }
 
 void tailrtc_sctp_destroy(tailrtc_sctp_t *sctp)
@@ -398,6 +430,7 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 sctp->state = SCTP_STATE_CLOSED;
                 atomic_store_explicit(&sctp->established_atomic, 0, memory_order_release);
                 atomic_store_explicit(&sctp->dc_open_atomic, 0, memory_order_release);
+                sctp_reset_stream_state(sctp);
             }
         } else if (ctype == SCTP_CHUNK_SHUTDOWN_ACK) {
             if (rx_vtag == sctp->local_vtag) {
@@ -406,11 +439,13 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 sctp->state = SCTP_STATE_CLOSED;
                 atomic_store_explicit(&sctp->established_atomic, 0, memory_order_release);
                 atomic_store_explicit(&sctp->dc_open_atomic, 0, memory_order_release);
+                sctp_reset_stream_state(sctp);
             }
         } else if (ctype == SCTP_CHUNK_ABORT) {
             sctp->state = SCTP_STATE_CLOSED;
             atomic_store_explicit(&sctp->established_atomic, 0, memory_order_release);
             atomic_store_explicit(&sctp->dc_open_atomic, 0, memory_order_release);
+            sctp_reset_stream_state(sctp);
             return 0;
         }
 
@@ -519,8 +554,100 @@ int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len
     d->ppid = (len == 0u) ? SCTP_PPID_STRING_EMPTY : SCTP_PPID_STRING;
     d->stream_id = sid;
     sctp->tx_msg_head++;
+    atomic_store_explicit(&sctp->tx_buf_used_atomic,
+                          sctp->tx_buf_head - sctp->tx_buf_tail,
+                          memory_order_release);
     tailrtc_mutex_unlock(&sctp->tx_msg_lock);
     return 0;
+}
+
+int tailrtc_sctp_enqueue_binary(tailrtc_sctp_t *sctp,
+                                const char *label,
+                                const uint8_t *data,
+                                size_t len)
+{
+    if (!sctp || !label || !label[0] || (!data && len > 0) || len > TAILRTC_SCTP_MAX_MSG_SIZE) {
+        return -1;
+    }
+    if (!atomic_load_explicit(&sctp->established_atomic, memory_order_acquire)) {
+        return -2;
+    }
+
+    tailrtc_mutex_lock(&sctp->tx_msg_lock);
+    int found = -1;
+    for (uint16_t i = 0u; i < SCTP_MAX_STREAMS; i++) {
+        if (atomic_load_explicit(&sctp->streams[i].open, memory_order_acquire) &&
+            strcmp(sctp->streams[i].label, label) == 0) {
+            found = (int)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        tailrtc_mutex_unlock(&sctp->tx_msg_lock);
+        return -2;
+    }
+
+    uint32_t msg_used = sctp->tx_msg_head - sctp->tx_msg_tail;
+    uint32_t buf_used = sctp->tx_buf_head - sctp->tx_buf_tail;
+    if (msg_used + SCTP_CTRL_RESERVE_SLOTS >= SCTP_TX_MSG_RING_CAP ||
+        buf_used + (uint32_t)len + SCTP_CTRL_RESERVE_BYTES > SCTP_TX_MSG_BUF_CAP) {
+        tailrtc_mutex_unlock(&sctp->tx_msg_lock);
+        return -3;
+    }
+
+    uint32_t bpos = sctp->tx_buf_head % SCTP_TX_MSG_BUF_CAP;
+    if (len > 0) {
+        uint32_t first = SCTP_TX_MSG_BUF_CAP - bpos;
+        if (first >= (uint32_t)len) {
+            memcpy(sctp->tx_msg_buf + bpos, data, len);
+        } else {
+            memcpy(sctp->tx_msg_buf + bpos, data, first);
+            memcpy(sctp->tx_msg_buf, data + first, len - first);
+        }
+        sctp->tx_buf_head += (uint32_t)len;
+    }
+
+    sctp_tx_msg_desc_t *d = &sctp->tx_msgs[sctp->tx_msg_head % SCTP_TX_MSG_RING_CAP];
+    d->buf_offset = bpos;
+    d->len = (uint32_t)len;
+    d->ppid = (len == 0u) ? SCTP_PPID_BINARY_EMPTY : SCTP_PPID_BINARY;
+    d->stream_id = (uint16_t)found;
+    sctp->tx_msg_head++;
+    atomic_store_explicit(&sctp->tx_buf_used_atomic,
+                          sctp->tx_buf_head - sctp->tx_buf_tail,
+                          memory_order_release);
+    tailrtc_mutex_unlock(&sctp->tx_msg_lock);
+    return 0;
+}
+
+size_t tailrtc_sctp_buffered_bytes(const tailrtc_sctp_t *sctp)
+{
+    if (!sctp) {
+        return 0u;
+    }
+    size_t queued_msg = (size_t)atomic_load_explicit(&sctp->tx_buf_used_atomic, memory_order_acquire);
+    size_t queued_chk = (size_t)atomic_load_explicit(&sctp->queued_chunk_bytes_atomic, memory_order_acquire);
+    size_t flight = (size_t)atomic_load_explicit(&sctp->flight_bytes_atomic, memory_order_acquire);
+    return queued_msg + queued_chk + flight;
+}
+
+int tailrtc_sctp_is_stream_open(const tailrtc_sctp_t *sctp, const char *label)
+{
+    if (!sctp || !label || !label[0]) {
+        return 0;
+    }
+    tailrtc_sctp_t *ms = (tailrtc_sctp_t *)sctp;
+    int open = 0;
+    tailrtc_mutex_lock(&ms->tx_msg_lock);
+    for (uint16_t i = 0u; i < SCTP_MAX_STREAMS; i++) {
+        if (atomic_load_explicit(&ms->streams[i].open, memory_order_acquire) &&
+            strcmp(ms->streams[i].label, label) == 0) {
+            open = 1;
+            break;
+        }
+    }
+    tailrtc_mutex_unlock(&ms->tx_msg_lock);
+    return open;
 }
 
 int tailrtc_sctp_send_message(tailrtc_sctp_t *sctp,

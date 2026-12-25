@@ -149,6 +149,26 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
 int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len);
 
 /*
+ * Enqueues a binary DataChannel message (up to 262,144 bytes) on the named
+ * open DataChannel stream (e.g. "tiles") using SCTP PPID=53. Thread-safe.
+ * Returns 0 on success, -1 invalid args/size, -2 channel not open, -3 buffer full.
+ */
+int tailrtc_send_datachannel_binary(tailrtc_t *rtc,
+                                    const char *label,
+                                    const uint8_t *data,
+                                    size_t len);
+
+/*
+ * Returns total queued + in-flight SCTP DataChannel bytes (thread-safe).
+ */
+size_t tailrtc_datachannel_buffered_bytes(const tailrtc_t *rtc);
+
+/*
+ * Returns negotiated maximum DataChannel message size in bytes (thread-safe).
+ */
+uint32_t tailrtc_datachannel_max_message_size(const tailrtc_t *rtc);
+
+/*
  * Enqueues an encoded Opus audio packet into the priority audio ring (zero malloc,
  * bypasses video pacer) for immediate SRTP transmission on the I/O thread. Thread-safe.
  * Returns 0 on success, negative on error.

@@ -830,3 +830,48 @@ int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len)
     }
     return rc;
 }
+
+int tailrtc_send_datachannel_binary(tailrtc_t *rtc,
+                                    const char *label,
+                                    const uint8_t *data,
+                                    size_t len)
+{
+    if (!rtc || !rtc->sctp || !label || !label[0] || (!data && len > 0)) {
+        return -1;
+    }
+    uint32_t effective_max = tailrtc_datachannel_max_message_size(rtc);
+    if (len > effective_max) {
+        return -1;
+    }
+    if (!atomic_load_explicit(&rtc->connected, memory_order_acquire)) {
+        return -2;
+    }
+    int rc = tailrtc_sctp_enqueue_binary(rtc->sctp, label, data, len);
+    if (rc == 0) {
+        tailrtc_wake_io_thread(rtc);
+    }
+    return rc;
+}
+
+size_t tailrtc_datachannel_buffered_bytes(const tailrtc_t *rtc)
+{
+    if (!rtc || !rtc->sctp) {
+        return 0u;
+    }
+    return tailrtc_sctp_buffered_bytes(rtc->sctp);
+}
+
+uint32_t tailrtc_datachannel_max_message_size(const tailrtc_t *rtc)
+{
+    if (!rtc) {
+        return 65536u;
+    }
+    uint32_t effective_max = atomic_load_explicit(&rtc->peer_max_dc_msg_size, memory_order_acquire);
+    if (effective_max == 0u) {
+        return 65536u;
+    }
+    if (effective_max > TAILRTC_SCTP_MAX_MSG_SIZE) {
+        return TAILRTC_SCTP_MAX_MSG_SIZE;
+    }
+    return effective_max;
+}

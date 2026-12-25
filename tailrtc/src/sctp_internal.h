@@ -40,12 +40,14 @@
 #define SCTP_PARAM_FORWARD_TSN_SUPPORTED 0xC000u
 
 #define SCTP_MAX_CHUNK_PAYLOAD 1024u
-#define SCTP_TX_WINDOW         512u
+#define SCTP_TX_WINDOW         1024u
 #define SCTP_TX_MASK           (SCTP_TX_WINDOW - 1u)
 #define SCTP_RX_OOO_SLOTS      128u
 #define SCTP_RX_OOO_MASK       (SCTP_RX_OOO_SLOTS - 1u)
-#define SCTP_TX_MSG_RING_CAP   32u
-#define SCTP_TX_MSG_BUF_CAP    524288u /* 512 KiB zero-alloc message queue */
+#define SCTP_TX_MSG_RING_CAP   256u
+#define SCTP_TX_MSG_BUF_CAP    1048576u /* 1 MiB zero-alloc message queue */
+#define SCTP_CTRL_RESERVE_SLOTS 16u     /* Reserved for control text DCs */
+#define SCTP_CTRL_RESERVE_BYTES 65536u  /* 64 KiB reserved for control text DCs */
 #define SCTP_MAX_STREAMS       64u
 #define SCTP_DEFAULT_RWND      262144u
 
@@ -90,6 +92,11 @@ typedef struct sctp_tx_msg_desc_s {
     uint16_t stream_id;
 } sctp_tx_msg_desc_t;
 
+typedef struct sctp_stream_info_s {
+    _Atomic int open;
+    char label[32];
+} sctp_stream_info_t;
+
 struct tailrtc_sctp_s {
     tailrtc_sctp_config_t cfg;
     sctp_state_t state;
@@ -105,6 +112,10 @@ struct tailrtc_sctp_s {
     uint32_t cwnd;
     uint32_t ssthresh;
     uint32_t flight_bytes;
+    uint32_t queued_chunk_bytes;
+    _Atomic uint32_t flight_bytes_atomic;
+    _Atomic uint32_t queued_chunk_bytes_atomic;
+    _Atomic uint32_t tx_buf_used_atomic;
 
     uint8_t cookie_secret[32];
     uint8_t peer_cookie[512];
@@ -130,6 +141,7 @@ struct tailrtc_sctp_s {
     _Atomic int established_atomic;
     _Atomic int dc_open_atomic;
     _Atomic uint16_t dc_stream_id_atomic;
+    sctp_stream_info_t streams[SCTP_MAX_STREAMS];
 
     /* Outbound in-flight chunk ring (I/O-thread-only) */
     sctp_tx_chunk_t tx_chunks[SCTP_TX_WINDOW];

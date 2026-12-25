@@ -139,8 +139,26 @@ struct tr_media {
 
     /* XFixes cursor */
     int have_xfixes;
+    int xfixes_event_base;
     int cursor_hidden;        /* capture thread only */
     int cursor_hidden_atomic; /* atomic introspection */
+    unsigned long last_cursor_serial;
+    int have_cursor_box;
+    int prev_cur_x;
+    int prev_cur_y;
+    int prev_cur_w;
+    int prev_cur_h;
+
+    /* Tile output mode (out_mode/tile_fps/tile_baked_cursor/pending_tile_* under frame_mu) */
+    tr_media_out_mode_t out_mode;
+    int tile_fps;
+    int tile_baked_cursor;
+    int tile_reset_req;
+    int tile_force_kf;
+    uint64_t pending_tile_mask[TR_TILE_MASK_WORDS];
+    int pending_tile_full;
+    uint64_t cap_tile_mask[TR_TILE_MASK_WORDS]; /* capture thread only */
+    int cap_tile_full;
 
     /* window capture: shadow/corner exclusion marks (capture thread only) */
     int marks_seq;          /* bumped when capture geometry changes */
@@ -538,6 +556,12 @@ static int tr_open_display(tr_media *m, int initial_active) {
     /* XFixes */
     int xf_event = 0, xf_err = 0;
     m->have_xfixes = XFixesQueryExtension(m->dpy, &xf_event, &xf_err) ? 1 : 0;
+    m->xfixes_event_base = xf_event;
+    if (m->have_xfixes) {
+        XFixesSelectCursorInput(m->dpy, m->root, XFixesDisplayCursorNotifyMask);
+    }
+    m->last_cursor_serial = 0;
+    m->have_cursor_box = 0;
 
     /* XDamage (P0-1: DeltaRectangles + XDamageSubtract; F-15: low-rate hash fallback when absent) */
     int dmg_err = 0;
@@ -657,7 +681,39 @@ static int tr_rects_intersect(int ax, int ay, int aw, int ah,
     return (ax < bx + bw) && (ax + aw > bx) && (ay < by + bh) && (ay + ah > by);
 }
 
-static void tr_drain_and_subtract_damage(tr_media *m, int rx, int ry, int rw, int rh, int filter_rect) {
+static const char *tr_map_x11_cursor_name(const char *name) {
+    if (!name || !name[0]) return "default";
+    if (strcmp(name, "xterm") == 0 || strcmp(name, "text") == 0 || strcmp(name, "ibeam") == 0) return "text";
+    if (strcmp(name, "hand1") == 0 || strcmp(name, "hand2") == 0 || strcmp(name, "pointer") == 0 || strcmp(name, "pointing_hand") == 0) return "pointer";
+    if (strcmp(name, "sb_h_double_arrow") == 0 || strcmp(name, "ew-resize") == 0 || strcmp(name, "col-resize") == 0 || strcmp(name, "size_hor") == 0) return "ew-resize";
+    if (strcmp(name, "sb_v_double_arrow") == 0 || strcmp(name, "ns-resize") == 0 || strcmp(name, "row-resize") == 0 || strcmp(name, "size_ver") == 0) return "ns-resize";
+    if (strcmp(name, "bd_double_arrow") == 0 || strcmp(name, "nwse-resize") == 0 || strcmp(name, "size_fdiag") == 0 || strcmp(name, "top_left_corner") == 0 || strcmp(name, "bottom_right_corner") == 0) return "nwse-resize";
+    if (strcmp(name, "fd_double_arrow") == 0 || strcmp(name, "nesw-resize") == 0 || strcmp(name, "size_bdiag") == 0 || strcmp(name, "top_right_corner") == 0 || strcmp(name, "bottom_left_corner") == 0) return "nesw-resize";
+    if (strcmp(name, "fleur") == 0 || strcmp(name, "move") == 0 || strcmp(name, "all-scroll") == 0 || strcmp(name, "size_all") == 0) return "move";
+    if (strcmp(name, "watch") == 0 || strcmp(name, "wait") == 0) return "wait";
+    if (strcmp(name, "left_ptr_watch") == 0 || strcmp(name, "progress") == 0 || strcmp(name, "half-busy") == 0) return "progress";
+    if (strcmp(name, "crosshair") == 0 || strcmp(name, "tcross") == 0 || strcmp(name, "cross") == 0) return "crosshair";
+    if (strcmp(name, "crossed_circle") == 0 || strcmp(name, "not-allowed") == 0 || strcmp(name, "no-drop") == 0) return "not-allowed";
+    if (strcmp(name, "grab") == 0 || strcmp(name, "openhand") == 0) return "grab";
+    if (strcmp(name, "grabbing") == 0 || strcmp(name, "closedhand") == 0) return "grabbing";
+    return "default";
+}
+
+static void tr_sync_cursor_shape(tr_media *m) {
+    if (!m->have_xfixes || !m->cfg.on_cursor_shape) return;
+    tr_xerr_flag = 0;
+    XFixesCursorImage *cur = XFixesGetCursorImage(m->dpy);
+    if (!cur) return;
+    if (cur->cursor_serial != m->last_cursor_serial) {
+        m->last_cursor_serial = cur->cursor_serial;
+        const char *css = tr_map_x11_cursor_name(cur->name);
+        m->cfg.on_cursor_shape(m->cfg.user, css);
+    }
+    XFree(cur);
+}
+
+static void tr_drain_and_subtract_damage(tr_media *m, int rx, int ry, int rw, int rh,
+                                         int filter_rect, int collect_tiles) {
     if (!m->have_damage) {
         /* F-15 / F-20: never force dirty=1 at 30fps when XDamage is absent;
          * caller uses low-rate hash-gated fallback when skip_clean_frames=1. */
@@ -665,6 +721,7 @@ static void tr_drain_and_subtract_damage(tr_media *m, int rx, int ry, int rw, in
     }
     int saw_any_damage = 0;
     int matched_damage = 0;
+    int saw_cursor_change = 0;
     while (XEventsQueued(m->dpy, QueuedAfterFlush) > 0) {
         XEvent ev;
         XNextEvent(m->dpy, &ev);
@@ -675,7 +732,14 @@ static void tr_drain_and_subtract_damage(tr_media *m, int rx, int ry, int rw, in
                 tr_rects_intersect(dev->area.x, dev->area.y, dev->area.width, dev->area.height,
                                    rx, ry, rw, rh)) {
                 matched_damage = 1;
+                if (collect_tiles) {
+                    tr_tile_mask_mark_rect(m->cap_tile_mask, rw, rh,
+                                           dev->area.x - rx, dev->area.y - ry,
+                                           dev->area.width, dev->area.height);
+                }
             }
+        } else if (m->have_xfixes && ev.type == m->xfixes_event_base + XFixesCursorNotify) {
+            saw_cursor_change = 1;
         }
     }
     if (saw_any_damage && m->damage) {
@@ -685,6 +749,13 @@ static void tr_drain_and_subtract_damage(tr_media *m, int rx, int ry, int rw, in
     }
     if (matched_damage) {
         __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
+    }
+    if (saw_cursor_change) {
+        __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->cursor_dirty, 1, __ATOMIC_RELEASE);
+        if (collect_tiles) {
+            tr_sync_cursor_shape(m);
+        }
     }
 }
 
@@ -714,12 +785,27 @@ static uint64_t tr_hash_bgra_sparse(const uint8_t *bgra, int w, int h) {
  * Cursor coordinates are root-absolute; subtract the capture origin so the
  * pointer lands at the same position in window-crop frames. */
 static void tr_overlay_cursor(tr_media *m, int cap_x, int cap_y,
-                              uint8_t *bgra, int w, int h, int stride) {
+                              uint8_t *bgra, int w, int h, int stride,
+                              int mark_tile_bbox) {
     if (!m->have_xfixes) return;
     XFixesCursorImage *cur = XFixesGetCursorImage(m->dpy);
     if (!cur) return;
     int cx = cur->x - cur->xhot - cap_x;
     int cy = cur->y - cur->yhot - cap_y;
+    if (mark_tile_bbox) {
+        if (m->have_cursor_box) {
+            tr_tile_mask_mark_rect(m->cap_tile_mask, w, h,
+                                   m->prev_cur_x, m->prev_cur_y,
+                                   m->prev_cur_w, m->prev_cur_h);
+        }
+        tr_tile_mask_mark_rect(m->cap_tile_mask, w, h,
+                               cx, cy, (int)cur->width, (int)cur->height);
+        m->prev_cur_x = cx;
+        m->prev_cur_y = cy;
+        m->prev_cur_w = (int)cur->width;
+        m->prev_cur_h = (int)cur->height;
+        m->have_cursor_box = 1;
+    }
     for (int y = 0; y < (int)cur->height; y++) {
         int dy = cy + y;
         if (dy < 0 || dy >= h) continue;
@@ -921,7 +1007,8 @@ static void tr_marks_fill(tr_media *m, uint8_t *dst, int w, int h) {
 }
 
 static int tr_capture_one(tr_media *m, int cap_x, int cap_y, int w, int h,
-                          uint8_t *dst_bgra, size_t dst_sz) {
+                          uint8_t *dst_bgra, size_t dst_sz,
+                          int overlay_cursor, int mark_tile_cursor_bbox) {
     if (w < 1 || h < 1) return -1;
     if (dst_sz < (size_t)w * (size_t)h * 4) return -1;
 
@@ -972,8 +1059,8 @@ static int tr_capture_one(tr_media *m, int cap_x, int cap_y, int w, int h,
         }
     }
     tr_marks_fill(m, dst_bgra, w, h);
-    if (!m->cfg.disable_cursor_overlay) {
-        tr_overlay_cursor(m, cap_x, cap_y, dst_bgra, w, h, w * 4);
+    if (overlay_cursor) {
+        tr_overlay_cursor(m, cap_x, cap_y, dst_bgra, w, h, w * 4, mark_tile_cursor_bbox);
     }
     return 0;
 }
@@ -1257,6 +1344,9 @@ static void *tr_capture_thread(void *arg) {
             break;
         }
         int is_active = m->active;
+        tr_media_out_mode_t cur_out_mode = m->out_mode;
+        int cur_tile_fps = m->tile_fps > 0 ? m->tile_fps : 60;
+        int cur_tile_baked_cursor = m->tile_baked_cursor;
         uint64_t probe_target = m->geom_probe_req;
         char sel[128];
         snprintf(sel, sizeof(sel), "%s", m->win_selector);
@@ -1267,6 +1357,10 @@ static void *tr_capture_thread(void *arg) {
         int cur_h = m->cap_h;
         int force = __atomic_exchange_n(&m->force_capture, 0, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&m->frame_mu);
+
+        int tiles_mode = (cur_out_mode == TR_MEDIA_OUT_TILES);
+        uint64_t eff_frame_us = tiles_mode ? (1000000ull / (uint64_t)cur_tile_fps) : frame_us;
+        uint64_t eff_keepalive_us = tiles_mode ? 0ull : keepalive_us;
 
         tr_drain_wake_efd(m);
 
@@ -1382,11 +1476,14 @@ static void *tr_capture_thread(void *arg) {
         }
 
         /* 3) Drain XDamage & call XDamageSubtract BEFORE XShmGetImage (P0-1) */
-        tr_drain_and_subtract_damage(m, cur_x, cur_y, cur_w, cur_h, wmode);
+        tr_drain_and_subtract_damage(m, cur_x, cur_y, cur_w, cur_h, wmode, tiles_mode);
+        if (tiles_mode && !cur_tile_baked_cursor && m->last_cursor_serial == 0) {
+            tr_sync_cursor_shape(m);
+        }
 
         /* Optional external X pointer movement tracking + instant input wake */
         int cursor_moved = __atomic_exchange_n(&m->cursor_dirty, 0, __ATOMIC_ACQ_REL) ? 1 : 0;
-        if (m->cfg.track_cursor_moves && have_rect) {
+        if (m->cfg.track_cursor_moves && have_rect && (!tiles_mode || cur_tile_baked_cursor)) {
             Window rr = None, cr = None;
             int rx = 0, ry = 0, wx = 0, wy = 0;
             unsigned int mask = 0;
@@ -1404,7 +1501,7 @@ static void *tr_capture_thread(void *arg) {
         }
 
         uint64_t now = tr_now_us();
-        int keepalive_due = (keepalive_us > 0 && (last_grab_us == 0 || (now >= last_grab_us && now - last_grab_us >= keepalive_us)));
+        int keepalive_due = (eff_keepalive_us > 0 && (last_grab_us == 0 || (now >= last_grab_us && now - last_grab_us >= eff_keepalive_us)));
         int want_kf = __atomic_load_n(&m->want_keyframe, __ATOMIC_ACQUIRE);
         int is_dirty = __atomic_load_n(&m->dirty, __ATOMIC_ACQUIRE);
         int no_damage_probe_due = (!m->have_damage && m->cfg.skip_clean_frames);
@@ -1430,8 +1527,10 @@ static void *tr_capture_thread(void *arg) {
                 scratch_cap = want_buf_sz;
             }
 
-            tr_set_xfixes_cursor_hidden(m, (!m->cfg.disable_cursor_overlay) ? 1 : 0);
-            int rc = tr_capture_one(m, cur_x, cur_y, cur_w, cur_h, scratch, want_buf_sz);
+            int do_overlay = tiles_mode ? cur_tile_baked_cursor : (!m->cfg.disable_cursor_overlay);
+            tr_set_xfixes_cursor_hidden(m, do_overlay ? 1 : 0);
+            int rc = tr_capture_one(m, cur_x, cur_y, cur_w, cur_h, scratch, want_buf_sz,
+                                    do_overlay, tiles_mode && cur_tile_baked_cursor);
             if (rc == 0) {
                 int deliver = 1;
                 int real_change = explicit_trigger;
@@ -1453,7 +1552,7 @@ static void *tr_capture_thread(void *arg) {
 
                 if (deliver) {
                     last_grab_us = tr_now_us();
-                    if (real_change && m->cfg.skip_clean_frames) tail_frames_left = 1;
+                    if (real_change && m->cfg.skip_clean_frames) tail_frames_left = tiles_mode ? 0 : 1;
                     else if (tail_frames_left > 0) tail_frames_left--;
 
                     if (m->cfg.on_raw_frame) {
@@ -1464,12 +1563,22 @@ static void *tr_capture_thread(void *arg) {
                         memcpy(m->frame_buf, scratch, want_buf_sz);
                         m->frame_pts_us = last_grab_us;
                         m->frame_ready = 1;
+                        if (tiles_mode) {
+                            if (geom_changed || !m->have_damage || force || want_kf ||
+                                m->cap_tile_full || !tr_tile_mask_any(m->cap_tile_mask)) {
+                                m->pending_tile_full = 1;
+                            } else {
+                                tr_tile_mask_or(m->pending_tile_mask, m->cap_tile_mask);
+                            }
+                            tr_tile_mask_zero(m->cap_tile_mask);
+                            m->cap_tile_full = 0;
+                        }
                         __atomic_add_fetch(&m->cap_count, 1, __ATOMIC_RELEASE);
                         pthread_cond_signal(&m->frame_cv);
                     }
                     pthread_mutex_unlock(&m->frame_mu);
 
-                    next += frame_us;
+                    next += eff_frame_us;
                     uint64_t after = tr_now_us();
                     if (next > after) tr_sleep_wakeable_us(m, next - after);
                     else next = after;
@@ -1484,23 +1593,23 @@ static void *tr_capture_thread(void *arg) {
         int poll_ms = 1000;
         if (!m->have_damage && m->cfg.skip_clean_frames) {
             poll_ms = (no_damage_hot_frames > 0) ? 50 : 250;
-        } else if (wmode || m->cfg.track_cursor_moves) {
+        } else if (wmode || (m->cfg.track_cursor_moves && (!tiles_mode || cur_tile_baked_cursor))) {
             poll_ms = 33;
-        } else if (keepalive_us > 0) {
-            poll_ms = (int)(keepalive_us / 1000ull);
+        } else if (eff_keepalive_us > 0) {
+            poll_ms = (int)(eff_keepalive_us / 1000ull);
             if (poll_ms < 1) poll_ms = 1;
         }
 
-        if (keepalive_us > 0) {
+        if (eff_keepalive_us > 0) {
             uint64_t cur_us = tr_now_us();
             uint64_t rem_ms = 1;
             if (last_grab_us == 0) {
-                rem_ms = (keepalive_us + 999ull) / 1000ull;
+                rem_ms = (eff_keepalive_us + 999ull) / 1000ull;
             } else if (cur_us > last_grab_us) {
                 uint64_t elapsed = cur_us - last_grab_us;
-                rem_ms = (elapsed < keepalive_us) ? ((keepalive_us - elapsed + 999ull) / 1000ull) : 1ull;
+                rem_ms = (elapsed < eff_keepalive_us) ? ((eff_keepalive_us - elapsed + 999ull) / 1000ull) : 1ull;
             } else {
-                rem_ms = (keepalive_us + 999ull) / 1000ull;
+                rem_ms = (eff_keepalive_us + 999ull) / 1000ull;
             }
             if ((int)rem_ms < poll_ms) poll_ms = (int)rem_ms;
         }
@@ -1529,6 +1638,18 @@ static void *tr_capture_thread(void *arg) {
     return NULL;
 }
 
+static void tr_cond_timedwait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int wait_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += wait_ms / 1000;
+    ts.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    (void)pthread_cond_timedwait(cv, mu, &ts);
+}
+
 static void *tr_encode_thread(void *arg) {
     tr_media *m = (tr_media *)arg;
     pthread_mutex_lock(&m->frame_mu);
@@ -1538,21 +1659,44 @@ static void *tr_encode_thread(void *arg) {
     int have_enc = (m->enc != NULL);
     uint8_t *enc_scratch = NULL;
     size_t enc_cap = 0;
+    int last_tile_w = 0;
+    int last_tile_h = 0;
+    int have_tile_scratch = 0;
+
+    tr_tile_encoder_t tile_enc;
+    tr_tile_encoder_init(&tile_enc, 2);
 
     while (!__atomic_load_n(&m->stop, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&m->frame_mu);
-        while ((!m->frame_ready || !m->active) && !__atomic_load_n(&m->stop, __ATOMIC_ACQUIRE)) {
-            if (!m->active && (have_enc || enc_scratch)) {
-                pthread_mutex_unlock(&m->frame_mu);
-                tr_encoder_close(m);
-                have_enc = 0;
-                m->last_reopen_us = 0;
-                free(enc_scratch);
-                enc_scratch = NULL;
-                enc_cap = 0;
-                pthread_mutex_lock(&m->frame_mu);
+        while (!__atomic_load_n(&m->stop, __ATOMIC_ACQUIRE)) {
+            if (!m->active) {
+                if (have_enc || enc_scratch || tile_enc.prev_bgra || tile_enc.stage_buf) {
+                    pthread_mutex_unlock(&m->frame_mu);
+                    tr_encoder_close(m);
+                    have_enc = 0;
+                    m->last_reopen_us = 0;
+                    tr_tile_encoder_reset(&tile_enc, 1);
+                    free(enc_scratch);
+                    enc_scratch = NULL;
+                    enc_cap = 0;
+                    have_tile_scratch = 0;
+                    pthread_mutex_lock(&m->frame_mu);
+                    continue;
+                }
+                pthread_cond_wait(&m->frame_cv, &m->frame_mu);
                 continue;
             }
+            if (m->out_mode == TR_MEDIA_OUT_TILES) {
+                if (m->frame_ready) break;
+                if (have_tile_scratch && tr_tile_encoder_needs_settle(&tile_enc, tr_now_us())) break;
+                if (have_tile_scratch && tile_enc.has_lossy_tainted) {
+                    tr_cond_timedwait_ms(&m->frame_cv, &m->frame_mu, 30);
+                    continue;
+                }
+                pthread_cond_wait(&m->frame_cv, &m->frame_mu);
+                continue;
+            }
+            if (m->frame_ready) break;
             pthread_cond_wait(&m->frame_cv, &m->frame_mu);
         }
         if (__atomic_load_n(&m->stop, __ATOMIC_ACQUIRE)) {
@@ -1560,7 +1704,113 @@ static void *tr_encode_thread(void *arg) {
             break;
         }
 
-        /* snapshot the frame tuple atomically: pixels + geometry travel together */
+        tr_media_out_mode_t cur_mode = m->out_mode;
+        if (cur_mode == TR_MEDIA_OUT_TILES) {
+            /* Backpressure gate BEFORE consuming frame_ready so capture coalesces dirty tiles */
+            if (m->cfg.can_send_tiles) {
+                pthread_mutex_unlock(&m->frame_mu);
+                int want_565_probe = 0;
+                uint32_t cap_probe = 0;
+                int can_send = m->cfg.can_send_tiles(m->cfg.user, &want_565_probe, &cap_probe);
+                pthread_mutex_lock(&m->frame_mu);
+                if (!m->active || __atomic_load_n(&m->stop, __ATOMIC_ACQUIRE)) {
+                    pthread_mutex_unlock(&m->frame_mu);
+                    continue;
+                }
+                if (!can_send) {
+                    tr_cond_timedwait_ms(&m->frame_cv, &m->frame_mu, 4);
+                    pthread_mutex_unlock(&m->frame_mu);
+                    continue;
+                }
+            }
+
+            int do_reset = m->tile_reset_req;
+            int do_kf = m->tile_force_kf;
+            m->tile_reset_req = 0;
+            m->tile_force_kf = 0;
+
+            uint64_t snap_mask[TR_TILE_MASK_WORDS];
+            int snap_full = m->pending_tile_full;
+            memcpy(snap_mask, m->pending_tile_mask, sizeof(snap_mask));
+
+            int copied = 0;
+            int w = last_tile_w;
+            int h = last_tile_h;
+            if (m->frame_ready && m->frame_buf && m->frame_buf_sz > 0) {
+                size_t sz = m->frame_buf_sz;
+                w = m->cap_w;
+                h = m->cap_h;
+                if (sz > enc_cap) {
+                    uint8_t *nb = (uint8_t *)realloc(enc_scratch, sz);
+                    if (nb) {
+                        enc_scratch = nb;
+                        enc_cap = sz;
+                    }
+                }
+                if (enc_scratch && enc_cap >= sz) {
+                    memcpy(enc_scratch, m->frame_buf, sz);
+                    copied = 1;
+                    last_tile_w = w;
+                    last_tile_h = h;
+                    have_tile_scratch = 1;
+                }
+                m->frame_ready = 0;
+                tr_tile_mask_zero(m->pending_tile_mask);
+                m->pending_tile_full = 0;
+            } else if (have_tile_scratch && enc_scratch && last_tile_w > 0 && last_tile_h > 0) {
+                copied = 1; /* lossless settle pass on last captured frame */
+            }
+            pthread_mutex_unlock(&m->frame_mu);
+
+            if (have_enc) {
+                tr_encoder_close(m);
+                have_enc = 0;
+                m->last_reopen_us = 0;
+            }
+            if (do_reset) {
+                tr_tile_encoder_reset(&tile_enc, 0);
+            }
+            if (!copied || !m->cfg.on_tile_packet) continue;
+
+            int want_565 = 0;
+            uint32_t pkt_cap = TR_TILE_DEFAULT_PKT_CAP;
+            if (m->cfg.can_send_tiles) {
+                (void)m->cfg.can_send_tiles(m->cfg.user, &want_565, &pkt_cap);
+            }
+            int force_kf = do_kf || __atomic_exchange_n(&m->want_keyframe, 0, __ATOMIC_ACQ_REL);
+            tr_tile_encode_opts_t topts;
+            memset(&topts, 0, sizeof(topts));
+            topts.force_keyframe = force_kf;
+            topts.use_rgb565 = want_565;
+            topts.pkt_cap = pkt_cap;
+            topts.now_us = tr_now_us();
+            topts.dirty_mask = (snap_full || force_kf) ? NULL : snap_mask;
+
+            uint64_t uncommitted[TR_TILE_MASK_WORDS];
+            tr_tile_mask_zero(uncommitted);
+            tr_tile_encode_result_t tres;
+            int erc = tr_tile_encoder_encode(&tile_enc, enc_scratch, w, h, w * 4,
+                                             &topts, m->cfg.on_tile_packet, m->cfg.user,
+                                             uncommitted, &tres);
+            if (erc > 0) {
+                __atomic_add_fetch(&m->enc_count, 1, __ATOMIC_RELEASE);
+            } else if (erc < 0) {
+                /* Preserve uncommitted dirty tiles for the next attempt */
+                pthread_mutex_lock(&m->frame_mu);
+                if (m->active && m->out_mode == TR_MEDIA_OUT_TILES) {
+                    if (tr_tile_mask_any(uncommitted)) {
+                        tr_tile_mask_or(m->pending_tile_mask, uncommitted);
+                    } else {
+                        m->pending_tile_full = 1;
+                    }
+                    m->frame_ready = 1;
+                }
+                pthread_mutex_unlock(&m->frame_mu);
+            }
+            continue;
+        }
+
+        /* H264 path: snapshot the frame tuple atomically: pixels + geometry travel together */
         size_t sz = m->frame_buf_sz;
         int w = m->cap_w;
         int h = m->cap_h;
@@ -1579,6 +1829,11 @@ static void *tr_encode_thread(void *arg) {
         }
         m->frame_ready = 0;
         pthread_mutex_unlock(&m->frame_mu);
+
+        if (tile_enc.prev_bgra || tile_enc.stage_buf) {
+            tr_tile_encoder_reset(&tile_enc, 1);
+            have_tile_scratch = 0;
+        }
 
         if (!copied) continue;
 
@@ -1605,6 +1860,7 @@ static void *tr_encode_thread(void *arg) {
         if (have_enc) tr_encode_bgra(m, enc_scratch, pts, w, h);
     }
 
+    tr_tile_encoder_reset(&tile_enc, 1);
     free(enc_scratch);
     return NULL;
 }
@@ -1634,6 +1890,10 @@ tr_media *tr_media_create(const tr_media_config *cfg) {
     /* F-04: active is initialized strictly once in tr_media_create so any
      * tr_media_set_active(1) call prior to tr_media_start() is preserved. */
     m->active = cfg->start_paused ? 0 : 1;
+    m->out_mode = (cfg->out_mode == TR_MEDIA_OUT_TILES) ? TR_MEDIA_OUT_TILES : TR_MEDIA_OUT_H264;
+    m->tile_fps = cfg->tile_fps > 0 ? cfg->tile_fps : 60;
+    m->tile_baked_cursor = cfg->tile_baked_cursor ? 1 : 0;
+    m->pending_tile_full = 1;
     m->target_available = 1;
     __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&m->want_keyframe, 1, __ATOMIC_RELEASE);
@@ -1675,15 +1935,20 @@ int tr_media_start(tr_media *m) {
             m->mask_buf = (uint8_t *)malloc((size_t)m->cap_w * (size_t)m->cap_h);
         }
 
-        if (tr_encoder_open(m, m->cap_w, m->cap_h) != 0) {
-            tr_log(&m->cfg, "x264 encoder open failed");
-            free(m->frame_buf); m->frame_buf = NULL; m->frame_buf_sz = 0;
-            tr_close_display(m);
-            return -4;
+        if (m->out_mode == TR_MEDIA_OUT_H264) {
+            if (tr_encoder_open(m, m->cap_w, m->cap_h) != 0) {
+                tr_log(&m->cfg, "x264 encoder open failed");
+                free(m->frame_buf); m->frame_buf = NULL; m->frame_buf_sz = 0;
+                tr_close_display(m);
+                return -4;
+            }
+            tr_log(&m->cfg, "encoder: x264 %dx%d fps=%d kbps=%d threads=%d zerolatency annexb",
+                   m->cap_w, m->cap_h, m->cfg.fps > 0 ? m->cfg.fps : 30,
+                   m->cur_bitrate_kbps, m->cfg.enc_threads > 0 ? m->cfg.enc_threads : 2);
+        } else {
+            tr_log(&m->cfg, "encoder: tiles %dx%d fps=%d zlib=L2 (x264 disabled)",
+                   m->cap_w, m->cap_h, m->tile_fps > 0 ? m->tile_fps : 60);
         }
-        tr_log(&m->cfg, "encoder: x264 %dx%d fps=%d kbps=%d threads=%d zerolatency annexb",
-               m->cap_w, m->cap_h, m->cfg.fps > 0 ? m->cfg.fps : 30,
-               m->cur_bitrate_kbps, m->cfg.enc_threads > 0 ? m->cfg.enc_threads : 2);
     } else {
         m->frame_buf = NULL;
         m->frame_buf_sz = 0;
@@ -1829,6 +2094,71 @@ void tr_media_set_target_bitrate(tr_media *m, uint32_t bitrate_bps) {
     m->want_bitrate_bps = bitrate_bps;
     m->cur_bitrate_kbps = kbps;
     pthread_mutex_unlock(&m->ctrl_mu);
+}
+
+void tr_media_set_out_mode(tr_media *m, tr_media_out_mode_t mode) {
+    if (!m) return;
+    tr_media_out_mode_t next = (mode == TR_MEDIA_OUT_TILES) ? TR_MEDIA_OUT_TILES : TR_MEDIA_OUT_H264;
+    pthread_mutex_lock(&m->frame_mu);
+    if (m->out_mode != next) {
+        m->out_mode = next;
+        m->tile_reset_req = 1;
+        m->tile_force_kf = 1;
+        m->pending_tile_full = 1;
+        __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->want_keyframe, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->force_capture, 1, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&m->frame_cv);
+    }
+    pthread_mutex_unlock(&m->frame_mu);
+    tr_wake_capture(m);
+    tr_log(&m->cfg, "media out_mode=%s", next == TR_MEDIA_OUT_TILES ? "tiles" : "h264");
+}
+
+tr_media_out_mode_t tr_media_get_out_mode(tr_media *m) {
+    if (!m) return TR_MEDIA_OUT_H264;
+    pthread_mutex_lock(&m->frame_mu);
+    tr_media_out_mode_t mode = m->out_mode;
+    pthread_mutex_unlock(&m->frame_mu);
+    return mode;
+}
+
+void tr_media_reset_tile_session(tr_media *m) {
+    if (!m) return;
+    pthread_mutex_lock(&m->frame_mu);
+    m->tile_reset_req = 1;
+    m->tile_force_kf = 1;
+    m->pending_tile_full = 1;
+    tr_tile_mask_zero(m->pending_tile_mask);
+    __atomic_store_n(&m->dirty, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->want_keyframe, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->force_capture, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&m->frame_cv);
+    pthread_mutex_unlock(&m->frame_mu);
+    tr_wake_capture(m);
+}
+
+void tr_media_notify_send_ready(tr_media *m) {
+    if (!m) return;
+    pthread_mutex_lock(&m->frame_mu);
+    pthread_cond_broadcast(&m->frame_cv);
+    pthread_mutex_unlock(&m->frame_mu);
+}
+
+void tr_media_set_tile_baked_cursor(tr_media *m, int baked) {
+    if (!m) return;
+    pthread_mutex_lock(&m->frame_mu);
+    m->tile_baked_cursor = baked ? 1 : 0;
+    pthread_mutex_unlock(&m->frame_mu);
+}
+
+void tr_media_set_tile_fps(tr_media *m, int fps) {
+    if (!m) return;
+    if (fps < 5) fps = 5;
+    if (fps > 120) fps = 120;
+    pthread_mutex_lock(&m->frame_mu);
+    m->tile_fps = fps;
+    pthread_mutex_unlock(&m->frame_mu);
 }
 
 int tr_media_get_geometry(tr_media *m, int *w, int *h, int *dpi) {

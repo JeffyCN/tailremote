@@ -28,6 +28,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tr_tile.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,6 +57,23 @@ typedef void (*tr_media_log_cb)(void *user, const char *msg);
 /* Optional raw BGRA hook fired on the capture thread after each successful
  * grab (mainly for diagnostics/tests; the host does not set it). */
 typedef void (*tr_media_raw_frame_cb)(void *user, const uint8_t *bgra, int w, int h);
+
+typedef enum {
+    TR_MEDIA_OUT_H264 = 0,
+    TR_MEDIA_OUT_TILES = 1
+} tr_media_out_mode_t;
+
+typedef int (*tr_media_tile_pkt_cb)(void *user,
+                                    const uint8_t *pkt,
+                                    size_t pkt_len,
+                                    int is_keyframe,
+                                    uint32_t frame_seq,
+                                    uint16_t pkt_idx,
+                                    uint16_t pkt_cnt);
+typedef int (*tr_media_can_send_tiles_cb)(void *user,
+                                          int *out_want_rgb565,
+                                          uint32_t *out_pkt_cap);
+typedef void (*tr_media_cursor_shape_cb)(void *user, const char *css_cursor);
 
 /* Capture mode descriptor (window-following capture).
  *  - mode 0: legacy full-desktop capture from (0,0), size cap_w x cap_h.
@@ -92,6 +111,13 @@ typedef struct {
     int enc_threads;            /* x264 i_threads: 0 => default 2 (clamped 1..4) */
     int disable_cursor_overlay; /* 1 = skip XFixes cursor overlay on captured frames */
     int track_cursor_moves;     /* 1 = wake static capture on external XQueryPointer motion */
+    /* Compressed tile stream mode (0 = legacy H264 default for full backwards compat): */
+    tr_media_out_mode_t out_mode;
+    int tile_fps;               /* target fps in TILES mode: 0 => 60 */
+    int tile_baked_cursor;      /* 1 = bake cursor into tiles, 0 = client HW cursor + shape sync */
+    tr_media_tile_pkt_cb on_tile_packet;
+    tr_media_can_send_tiles_cb can_send_tiles;
+    tr_media_cursor_shape_cb on_cursor_shape;
 } tr_media_config;
 
 tr_media *tr_media_create(const tr_media_config *cfg);
@@ -109,6 +135,14 @@ void tr_media_notify_cursor_move(tr_media *m);     /* lock-free wake on pointer 
 /* Contract stubs: mirror tailrtc_config_t callbacks. Thread-safe. */
 void tr_media_request_keyframe(tr_media *m); /* forces next frame IDR & wakes static poll */
 void tr_media_set_target_bitrate(tr_media *m, uint32_t bitrate_bps);
+
+/* Tile stream mode controls (thread-safe). */
+void tr_media_set_out_mode(tr_media *m, tr_media_out_mode_t mode);
+tr_media_out_mode_t tr_media_get_out_mode(tr_media *m);
+void tr_media_reset_tile_session(tr_media *m);
+void tr_media_notify_send_ready(tr_media *m);
+void tr_media_set_tile_baked_cursor(tr_media *m, int baked);
+void tr_media_set_tile_fps(tr_media *m, int fps);
 
 /* Window capture mode (thread-safe, applies on the next captured frame).
  * selector: NULL/"" = full desktop (legacy); "active" | "0x<id>"/"<dec>"

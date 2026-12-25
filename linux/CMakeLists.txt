@@ -15,6 +15,7 @@ pkg_check_modules(X264 REQUIRED x264)
 pkg_check_modules(ALSA REQUIRED alsa)
 pkg_check_modules(OPUS REQUIRED opus)
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
 find_library(M_LIB m)
 
 # Xtst may lack pkg-config .pc on some Linux distros; search standard library paths.
@@ -25,14 +26,14 @@ endif()
 message(STATUS "XTST_LIB=${XTST_LIB}")
 
 # --- tr_media (module 2) ---
-add_library(tr_media STATIC tr_media.c tr_media.h)
+add_library(tr_media STATIC tr_media.c tr_media.h tr_tile.c tr_tile.h)
 target_include_directories(tr_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   ${X11_INCLUDE_DIRS} ${XEXT_INCLUDE_DIRS} ${XFIXES_INCLUDE_DIRS}
   ${XDAMAGE_INCLUDE_DIRS} ${XRANDR_INCLUDE_DIRS} ${X264_INCLUDE_DIRS} ${ALSA_INCLUDE_DIRS})
 target_link_libraries(tr_media PUBLIC
   ${X11_LIBRARIES} ${XEXT_LIBRARIES} ${XFIXES_LIBRARIES}
   ${XDAMAGE_LIBRARIES} ${XRANDR_LIBRARIES} ${X264_LIBRARIES} ${ALSA_LIBRARIES}
-  ${XTST_LIB} Threads::Threads)
+  ${XTST_LIB} ZLIB::ZLIB Threads::Threads)
 if(M_LIB)
   target_link_libraries(tr_media PUBLIC ${M_LIB})
 endif()
@@ -52,10 +53,27 @@ if(NOT MSVC)
   target_compile_options(tr_media_idle_test PRIVATE -Wall -Wextra -Werror)
 endif()
 
+add_executable(tr_tile_test tr_tile_test.c)
+target_link_libraries(tr_tile_test PRIVATE tr_media ZLIB::ZLIB Threads::Threads)
+if(NOT MSVC)
+  target_compile_options(tr_tile_test PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_executable(tr_cursor_test tr_cursor_test.c)
+target_link_libraries(tr_cursor_test PRIVATE tr_media ZLIB::ZLIB Threads::Threads)
+if(M_LIB)
+  target_link_libraries(tr_cursor_test PRIVATE ${M_LIB})
+endif()
+if(NOT MSVC)
+  target_compile_options(tr_cursor_test PRIVATE -Wall -Wextra -Werror)
+endif()
+
 enable_testing()
 add_test(NAME tr_media_test COMMAND tr_media_test)
 add_test(NAME tr_capture_bounds_test COMMAND tr_capture_bounds_test)
 add_test(NAME tr_media_idle_test COMMAND tr_media_idle_test)
+add_test(NAME tr_tile_test COMMAND tr_tile_test)
+add_test(NAME tr_cursor_test COMMAND tr_cursor_test)
 
 # --- tr_audio (module audio) ---
 add_library(tr_audio STATIC tr_audio.c tr_audio.h)

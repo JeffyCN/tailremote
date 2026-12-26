@@ -94,7 +94,17 @@ function startViewer() {
   const panel = $('panel');
   let host, display, prefs, input, panels, transfer, displaySwitcher;
   let hideTimer;
-  let viewerHz = 60;
+  let loadRetryTimer = null;
+  let loadRetryAttempt = 0;
+  const LOAD_RETRY_DELAYS = [500, 1000, 1500, 2000, 3000, 4000, 4000, 4000];
+  let viewerHz = (() => {
+    try {
+      const cached = Number(localStorage.getItem('tailremote.viewerHz'));
+      return cached === 30 || cached === 60 || cached === 90 || cached === 120 ? cached : 60;
+    } catch {
+      return 60;
+    }
+  })();
   let selectionGeneration = 0;
 
   const getHost = () => host;
@@ -109,7 +119,11 @@ function startViewer() {
   };
   const getPrefs = () => prefs;
   const getCurrent = () => current;
-  const beginSelection = () => ++selectionGeneration;
+  const beginSelection = () => {
+    clearTimeout(loadRetryTimer);
+    loadRetryTimer = null;
+    return ++selectionGeneration;
+  };
   const getSelectionGeneration = () => selectionGeneration;
   const isSelectionCurrent = (generation) => generation === selectionGeneration;
 
@@ -128,8 +142,11 @@ function startViewer() {
     };
   }
 
-  const viewerHzReady = measureViewerHz().then((hz) => {
+  measureViewerHz().then((hz) => {
     viewerHz = hz;
+    try {
+      localStorage.setItem('tailremote.viewerHz', String(hz));
+    } catch {}
     if (display && prefs && !prefs.dataSaver) {
       const nextFps = streamMode(prefs).fps;
       if (nextFps > prefs.fps) {
@@ -317,7 +334,9 @@ function startViewer() {
   }
   refreshPin();
 
-  async function load() {
+  async function load(opts) {
+    const isRetry = opts?.retry === true;
+    if (!isRetry) loadRetryAttempt = 0;
     const generation = beginSelection();
     panels?.closePanel();
     stopSession();
@@ -329,6 +348,7 @@ function startViewer() {
     try {
       const status = await api('/api/status');
       if (!isSelectionCurrent(generation)) return;
+      loadRetryAttempt = 0;
       host = status;
       if (completedUpdateVersion && status.update?.current !== completedUpdateVersion) {
         clearCompletedUpdateVersion();
@@ -362,18 +382,32 @@ function startViewer() {
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
       if (error.status === 401 || error.authRequired) {
+        loadRetryAttempt = 0;
         showAuth();
         return;
       }
       const isPrereq = error.message === t('conn.needScreenPerm') || error.message === t('conn.displayGone');
-      if (isPrereq) showConnection(error.message, true);
-      else showConnection(t('conn.failed'), true, { context: 'Web Viewer status', error: error.message || String(error) });
+      const isClientErr = Boolean(error.status && error.status >= 400 && error.status < 500);
+      if (isPrereq) {
+        loadRetryAttempt = 0;
+        showConnection(error.message, true);
+        return;
+      }
+      if (!isClientErr && loadRetryAttempt < LOAD_RETRY_DELAYS.length) {
+        const delay = LOAD_RETRY_DELAYS[loadRetryAttempt++];
+        showConnection(t('conn.connecting'), false);
+        loadRetryTimer = setTimeout(() => {
+          loadRetryTimer = null;
+          if (isSelectionCurrent(generation)) load({ retry: true });
+        }, delay);
+        return;
+      }
+      loadRetryAttempt = 0;
+      showConnection(t('conn.failed'), true, { context: 'Web Viewer status', error: error.message || String(error) });
     }
   }
 
   async function selectDisplay(next, push, generation = beginSelection(), matchViewer = true) {
-    if (!isSelectionCurrent(generation)) return;
-    await viewerHzReady;
     if (!isSelectionCurrent(generation)) return;
     if (next.isVirtual && matchViewer && !phoneViewer) {
       const isWin = host.platform === 'windows';

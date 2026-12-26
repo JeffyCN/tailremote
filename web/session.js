@@ -239,6 +239,7 @@ export function initSession({
   let disconnectTimer = null;
   let autoReconnectAttempts = 0;
   let autoReconnectStartedAt = 0;
+  let reconnectGraceUntil = 0;
   let pendingReconnect = false;
   let suppressAutoReconnect = false;
   let startupRecoveryAttempts = 0;
@@ -246,7 +247,15 @@ export function initSession({
   const hevcTracker = createHevcFallbackTracker();
   let foregroundWatchdog = null;
 
-  clearConnectOverlay = () => clearTimeout(connectOverlayTimer);
+  clearConnectOverlay = () => {
+    clearTimeout(connectOverlayTimer);
+    connectOverlayTimer = null;
+  };
+  const hasVisiblePicture = () => Boolean(
+    ((video.srcObject && video.videoWidth > 0) ||
+      (tileCanvas && !tileCanvas.hidden && tileCanvas.width > 0)) &&
+      $('connection').hidden,
+  );
   setSuppressAutoReconnect = (value) => { suppressAutoReconnect = value; };
   resetStartupRecovery = () => {
     startupRecoveryAttempts = 0;
@@ -266,6 +275,7 @@ export function initSession({
     if (resetAttempts) {
       autoReconnectAttempts = 0;
       autoReconnectStartedAt = 0;
+      reconnectGraceUntil = 0;
     }
   }
 
@@ -294,7 +304,21 @@ export function initSession({
     }
     autoReconnectAttempts++;
     const host = getHost();
-    showConnection(host?.name ? t('conn.connectingTo', { name: host.name }) : t('conn.connecting'), false);
+    const title = host?.name ? t('conn.connectingTo', { name: host.name }) : t('conn.connecting');
+    if (hasVisiblePicture()) {
+      if (!reconnectGraceUntil) reconnectGraceUntil = now + 1500;
+      const rem = Math.max(0, reconnectGraceUntil - now);
+      if (rem === 0) {
+        showConnection(title, false);
+      } else if (!connectOverlayTimer) {
+        connectOverlayTimer = setTimeout(() => {
+          connectOverlayTimer = null;
+          if (!hostUpdating && !suppressAutoReconnect && getDisplay()) showConnection(title, false);
+        }, rem);
+      }
+    } else {
+      showConnection(title, false);
+    }
     autoReconnectTimer = setTimeout(() => {
       autoReconnectTimer = null;
       if (!hostUpdating && !suppressAutoReconnect && getDisplay()) connect();
@@ -315,6 +339,7 @@ export function initSession({
 
   function retire(session, pageExit = false) {
     if (!session) return;
+    session.retired = true;
     session.stopJb?.();
     session.tileRenderer?.destroy?.();
     session.tileRenderer = null;
@@ -382,7 +407,7 @@ export function initSession({
       getTransfer().showToast(t('update.completedToast', { version: completedUpdateVersion }), 5000);
       clearCompletedUpdateVersion();
     }
-    clearTimeout(connectOverlayTimer);
+    clearConnectOverlay();
     clearSlowConnect();
     $('connection').hidden = true;
     refreshSound();
@@ -394,12 +419,8 @@ export function initSession({
     suppressAutoReconnect = false;
     clearAutoReconnect(false);
     const generation = ++version;
-    const hadPicture = Boolean(
-      ((video.srcObject && video.videoWidth > 0) ||
-        (tileCanvas && !tileCanvas.hidden && tileCanvas.width > 0)) &&
-        $('connection').hidden,
-    );
-    clearTimeout(connectOverlayTimer);
+    const hadPicture = hasVisiblePicture();
+    clearConnectOverlay();
     retire(current);
     current = null;
     lastRtcStats = null;
@@ -415,13 +436,24 @@ export function initSession({
     if (!display || !prefs) return;
     claimTab(display.id);
     if (hadPicture) {
-      connectOverlayTimer = setTimeout(() => {
-        if (generation === version) showConnection(t('conn.connectingTo', { name: host.name }));
-      }, 1500);
+      const rem = reconnectGraceUntil ? Math.max(0, reconnectGraceUntil - Date.now()) : 1500;
+      if (rem === 0) {
+        showConnection(t('conn.connectingTo', { name: host.name }));
+      } else {
+        connectOverlayTimer = setTimeout(() => {
+          connectOverlayTimer = null;
+          if (generation === version) showConnection(t('conn.connectingTo', { name: host.name }));
+        }, rem);
+      }
     } else if (completedUpdateVersion) {
       showConnection(t('update.reconnectingTitle', { version: completedUpdateVersion }));
       $('connectionSub').textContent = t('update.reconnectingSub');
       $('connectionSub').hidden = false;
+    } else if ($('connection').hidden) {
+      connectOverlayTimer = setTimeout(() => {
+        connectOverlayTimer = null;
+        if (generation === version) showConnection(t('conn.connectingTo', { name: host.name }));
+      }, 400);
     } else {
       showConnection(t('conn.connectingTo', { name: host.name }));
     }
@@ -435,6 +467,7 @@ export function initSession({
       if (tilesChannel) tilesChannel.binaryType = 'arraybuffer';
       const session = {
         pc,
+        retired: false,
         sendInput: inputSender(channel, mouseChannel),
         sendRaw: (text) => {
           if (channel.readyState !== 'open') return false;
@@ -452,6 +485,7 @@ export function initSession({
       const onDisplayConfigChanged = onDisplayChange(session);
       const directionSwitched = () => {
         if (current !== session) return;
+        session.retired = true;
         suppressAutoReconnect = true;
         clearAutoReconnect(true);
         clearFirstFrameWatchdog(session, true);
@@ -465,6 +499,17 @@ export function initSession({
         resetRemoteCursor();
         showConnection(t('conn.directionSwitched'), true);
       };
+      const onControlChannelDrop = () => {
+        if (session.retired || current !== session || hostUpdating || suppressAutoReconnect) return;
+        if (!scheduleAutoReconnect(t('conn.lost'))) {
+          showConnection(t('conn.lost'), true, {
+            context: 'WebRTC control channel',
+            error: 'Control DataChannel closed unexpectedly',
+          });
+        }
+      };
+      channel.onclosing = onControlChannelDrop;
+      channel.onclose = onControlChannelDrop;
       channel.onmessage = async ({ data }) => {
         if (session !== current) return;
         if (typeof data === 'string' && data.startsWith('{')) {

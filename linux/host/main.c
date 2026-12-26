@@ -118,6 +118,8 @@ struct app_s {
 
     char token[128];
     int no_token;
+    uint32_t cookie_ttl_sec;
+    int ephemeral_token;
     char allow_cidrs[512];
     char web_root[512];
     char display_name[64];
@@ -1879,7 +1881,8 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         "\"encoder\":\"%s\","
         "\"vaapiAvailable\":%s,"
         "\"vaapiFallbacks\":%llu,"
-        "\"encoderErrors\":%llu"
+        "\"encoderErrors\":%llu,"
+        "\"authMode\":\"%s\""
         "}",
         esc_host,
         sw, sh, sw, sh,
@@ -1936,8 +1939,13 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         enc_name,
         vaapi_avail ? "true" : "false",
         (unsigned long long)enc_stats.vaapi_fallbacks,
-        (unsigned long long)enc_stats.encoder_errors
+        (unsigned long long)enc_stats.encoder_errors,
+        app->no_token ? "none" : "token"
     );
+}
+
+static int inline_status_cb(void *user, char *buf, size_t cap) {
+    return format_status_json((app_t *)user, buf, cap);
 }
 
 static void handle_http(void *user, const tr_http_req *req, tr_http_resp *resp,
@@ -2539,9 +2547,11 @@ static void usage(void) {
     fprintf(stderr,
         "trlinux - TailRemote Linux host (module 3)\n"
         "Usage:\n"
-        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground] [--capture-window SELECTOR] [--stream-mode h264|tiles|h264-only] [--tile-baked-cursor]\n"
+        "  trlinux start [--json] [--port N] [--bind ADDR] [--allow-cidr CIDRS] [--no-token] [--cookie-ttl SEC] [--ephemeral-token] [--display :N] [--web-root PATH] [--token TOK] [--state PATH] [--foreground] [--capture-window SELECTOR] [--stream-mode h264|tiles|h264-only] [--tile-baked-cursor]\n"
         "  trlinux status [--json] [--state PATH]\n"
         "  trlinux stop [--json] [--state PATH]\n"
+        "    --cookie-ttl SEC          : Max-Age for tr_token cookie in seconds (default 2592000; 0=session)\n"
+        "    --ephemeral-token         : generate a fresh token on each start instead of persisting it\n"
         "    --capture-window SELECTOR : capture region = target window content bounds\n"
         "      (\"active\", \"0x<id>\"/\"<dec>\", \"title:SUB\"; omit = full desktop)\n"
         "    --stream-mode MODE        : default stream transport (h264, tiles, h264-only; env TRLINUX_STREAM_MODE)\n"
@@ -3187,6 +3197,8 @@ static int run_server(app_t *app, int foreground, int json_out) {
     hcfg.web_root = app->web_root;
     hcfg.token = app->no_token ? "" : app->token;
     hcfg.allow_cidrs = app->allow_cidrs[0] ? app->allow_cidrs : NULL;
+    hcfg.cookie_ttl_sec = app->cookie_ttl_sec;
+    hcfg.inline_status_fn = inline_status_cb;
     /* Invariant: all HTTP handling runs serially on the single accept thread;
      * httpd.c must not become per-connection threaded without adding locks. */
     hcfg.handler = handle_http;
@@ -3353,9 +3365,11 @@ static int do_start(int argc, char **argv) {
     const char *session_s = get_arg(argc, argv, "--session");
     const char *capture_window_s = get_arg(argc, argv, "--capture-window");
     const char *stream_mode_s = get_arg(argc, argv, "--stream-mode");
+    const char *cookie_ttl_s = get_arg(argc, argv, "--cookie-ttl");
     int tile_baked_cursor = !has_flag(argc, argv, "--no-tile-baked-cursor");
     if (has_flag(argc, argv, "--tile-baked-cursor")) tile_baked_cursor = 1;
     int no_token = has_flag(argc, argv, "--no-token");
+    int ephemeral_token = has_flag(argc, argv, "--ephemeral-token");
 
     app_t *app = &g_app;
     memset(app, 0, sizeof(*app));
@@ -3390,6 +3404,21 @@ static int do_start(int argc, char **argv) {
         strncpy(app->allow_cidrs, allow_cidr_s, sizeof(app->allow_cidrs)-1);
     }
     app->no_token = no_token;
+    app->ephemeral_token = ephemeral_token;
+    app->cookie_ttl_sec = TR_HTTPD_DEFAULT_COOKIE_TTL_SEC;
+    if (cookie_ttl_s && cookie_ttl_s[0]) {
+        char *ep = NULL;
+        unsigned long long v = strtoull(cookie_ttl_s, &ep, 10);
+        if (!ep || *ep != '\0' || cookie_ttl_s[0] == '-' || v > 315360000ull) {
+            if (json_out) {
+                printf("{\"ok\":false,\"error\":\"invalid --cookie-ttl (expected 0..315360000 seconds)\"}\n");
+            } else {
+                fprintf(stderr, "ERROR: invalid --cookie-ttl '%s'\n", cookie_ttl_s);
+            }
+            return 2;
+        }
+        app->cookie_ttl_sec = (uint32_t)v;
+    }
     if (state_s) strncpy(app->state_path, state_s, sizeof(app->state_path)-1);
     else default_state_path(app->state_path, sizeof(app->state_path));
     if (session_s && session_s[0]) strncpy(app->session_cmd, session_s, sizeof(app->session_cmd)-1);
@@ -3444,8 +3473,25 @@ static int do_start(int argc, char **argv) {
         app->token[0] = '\0';
     } else if (token_s && token_s[0]) {
         strncpy(app->token, token_s, sizeof(app->token)-1);
-    } else {
+    } else if (app->ephemeral_token) {
         gen_token(app->token, sizeof(app->token));
+    } else {
+        char tok_path[600];
+        const char *sdir = getenv("STATE_DIRECTORY");
+        if (sdir && sdir[0]) {
+            char dir[512];
+            snprintf(dir, sizeof(dir), "%s", sdir);
+            char *colon = strchr(dir, ':');
+            if (colon) *colon = '\0';
+            snprintf(tok_path, sizeof(tok_path), "%.500s/token", dir);
+        } else {
+            snprintf(tok_path, sizeof(tok_path), "%.580s.token", app->state_path);
+        }
+        int created = 0;
+        if (tr_httpd_token_file_load_or_create(tok_path, app->token, sizeof(app->token), &created) != 0) {
+            fprintf(stderr, "WARN: persisted token file '%s' unusable; falling back to ephemeral token\n", tok_path);
+            gen_token(app->token, sizeof(app->token));
+        }
     }
 
     /* refuse if already running */

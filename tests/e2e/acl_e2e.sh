@@ -15,7 +15,7 @@ WORK="/tmp/acl-e2e-$$"
 mkdir -p "${WORK}"
 
 pass=0
-total=20
+total=26
 
 step_ok()   { echo "PASS: $1"; pass=$((pass+1)); }
 step_fail() { echo "FAIL: $1"; }
@@ -28,7 +28,9 @@ cleanup() {
   "${TRLINUX}" stop --json --state "${STATE}-cidr" >/dev/null 2>&1 || true
   "${TRLINUX}" stop --json --state "${STATE}-p3" >/dev/null 2>&1 || true
   "${TRLINUX}" stop --json --state "${STATE}-p4" >/dev/null 2>&1 || true
-  rm -rf "${WORK}" "${STATE}" "${STATE}.log" "${STATE}-a" "${STATE}-a.log" "${STATE}-b" "${STATE}-b.log" "${STATE}-tok" "${STATE}-tok.log" "${STATE}-cidr" "${STATE}-cidr.log" "${STATE}-p3" "${STATE}-p3.log" "${STATE}-p4" "${STATE}-p4.log"
+  "${TRLINUX}" stop --json --state "${STATE}-lf" >/dev/null 2>&1 || true
+  "${TRLINUX}" stop --json --state "${STATE}-pers" >/dev/null 2>&1 || true
+  rm -rf "${WORK}" "${STATE}" "${STATE}.log" "${STATE}.token" "${STATE}-a" "${STATE}-a.log" "${STATE}-b" "${STATE}-b.log" "${STATE}-tok" "${STATE}-tok.log" "${STATE}-cidr" "${STATE}-cidr.log" "${STATE}-p3" "${STATE}-p3.log" "${STATE}-p4" "${STATE}-p4.log" "${STATE}-lf" "${STATE}-lf.log" "${STATE}-pers" "${STATE}-pers.log" "${STATE}-pers.token"
 }
 trap cleanup EXIT
 
@@ -263,6 +265,81 @@ sleep 0.4
 P20=$(curl -s -o "${WORK}/p20.json" -w '%{http_code}' --max-time 2 -H 'Cookie: tr_token=WRONG; tr_token=tokp4' "http://127.0.0.1:${P4_PORT}/api/status" 2>/dev/null)
 if [ "${P20}" = "200" ] && grep -q '"ok":true' "${WORK}/p20.json"; then step_ok "20) P4 cookie scans all same-name items (WRONG then real) -> 200"; else step_fail "20) P4 cookie (http=${P20} body=$(cat ${WORK}/p20.json | head -c 120))"; fi
 "${TRLINUX}" stop --json --state "${STATE}-p4" >/dev/null 2>&1 || true
+sleep 0.2
+
+# 21) LAN --no-token + CIDR: authMode=="none" and GET / inlines __trInitialStatus
+LF_PORT=19042
+"${TRLINUX}" start --json --port "${LF_PORT}" --bind 127.0.0.1 --allow-cidr "127.0.0.1/32" --no-token --web-root "${ROOT_DIR}/web" --display ":109" --state "${STATE}-lf" > "${WORK}/p21_start.json" 2>&1
+sleep 0.4
+P21_ST=$(curl -s -o "${WORK}/p21_st.json" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${LF_PORT}/api/status" 2>/dev/null)
+P21_HTML=$(curl -s -o "${WORK}/p21_idx.html" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${LF_PORT}/" 2>/dev/null)
+if [ "${P21_ST}" = "200" ] && grep -q '"authMode":"none"' "${WORK}/p21_st.json" && [ "${P21_HTML}" = "200" ] && grep -q 'window.__trInitialStatus=' "${WORK}/p21_idx.html"; then
+  step_ok "21) LAN --no-token+CIDR exposes authMode=none and inlines __trInitialStatus"
+else
+  step_fail "21) LAN inline/authMode failed (st=${P21_ST} html=${P21_HTML})"
+fi
+"${TRLINUX}" stop --json --state "${STATE}-lf" >/dev/null 2>&1 || true
+sleep 0.2
+
+# 22-26) Token mode: no unauth inline leak, Max-Age + sliding renewal, persisted token, one-time ?key=
+PERS_PORT=19043
+rm -f "${STATE}-pers" "${STATE}-pers.token"
+"${TRLINUX}" start --json --port "${PERS_PORT}" --bind 127.0.0.1 --web-root "${ROOT_DIR}/web" --display ":110" --state "${STATE}-pers" > "${WORK}/p22_start1.json" 2>&1
+sleep 0.4
+TOK_PERS1=$(python3 -c "import json; print(json.load(open('${STATE}-pers'))['token'])" 2>/dev/null || true)
+
+# 22) Must-fail: unauthenticated GET / in token mode MUST NOT inline __trInitialStatus
+P22_HTML=$(curl -s -o "${WORK}/p22_idx.html" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PERS_PORT}/" 2>/dev/null)
+P22_ST=$(curl -s -o "${WORK}/p22_st.json" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PERS_PORT}/api/status" 2>/dev/null)
+if [ "${P22_HTML}" = "200" ] && ! grep -q 'window.__trInitialStatus=' "${WORK}/p22_idx.html" && [ "${P22_ST}" = "401" ] && grep -q '"authRequired":true' "${WORK}/p22_st.json"; then
+  step_ok "22) token mode: unauth GET / omits __trInitialStatus and /api/status returns 401 authRequired"
+else
+  step_fail "22) unauth inline/401 check failed (html=${P22_HTML} st=${P22_ST})"
+fi
+
+# 23) POST /api/auth sets Max-Age=2592000 cookie; GET /api/status with cookie renews Max-Age
+P23_AUTH=$(curl -s -D "${WORK}/p23_ahdr.txt" -o /dev/null -w '%{http_code}' --max-time 2 -X POST -H 'Content-Type: application/json' -d "{\"token\":\"${TOK_PERS1}\"}" "http://127.0.0.1:${PERS_PORT}/api/auth" 2>/dev/null)
+P23_REN=$(curl -s -D "${WORK}/p23_rhdr.txt" -o "${WORK}/p23_st.json" -w '%{http_code}' --max-time 2 -H "Cookie: tr_token=${TOK_PERS1}" "http://127.0.0.1:${PERS_PORT}/api/status" 2>/dev/null)
+if [ "${P23_AUTH}" = "200" ] && grep -qi "Max-Age=2592000" "${WORK}/p23_ahdr.txt" && [ "${P23_REN}" = "200" ] && grep -qi "Max-Age=2592000" "${WORK}/p23_rhdr.txt" && grep -q '"authMode":"token"' "${WORK}/p23_st.json"; then
+  step_ok "23) token mode: Set-Cookie carries Max-Age=2592000 and renews on /api/status"
+else
+  step_fail "23) Max-Age/renewal failed (auth=${P23_AUTH} ren=${P23_REN})"
+fi
+
+# 24) Persisted auto-token survives stop + restart with mode 0600
+"${TRLINUX}" stop --json --state "${STATE}-pers" >/dev/null 2>&1 || true
+sleep 0.3
+"${TRLINUX}" start --json --port "${PERS_PORT}" --bind 127.0.0.1 --web-root "${ROOT_DIR}/web" --display ":110" --state "${STATE}-pers" > "${WORK}/p24_start2.json" 2>&1
+sleep 0.4
+TOK_PERS2=$(python3 -c "import json; print(json.load(open('${STATE}-pers'))['token'])" 2>/dev/null || true)
+TOK_MODE=$(stat -c '%a' "${STATE}-pers.token" 2>/dev/null || true)
+P24_ST=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Cookie: tr_token=${TOK_PERS1}" "http://127.0.0.1:${PERS_PORT}/api/status" 2>/dev/null)
+if [ -n "${TOK_PERS1}" ] && [ "${TOK_PERS1}" = "${TOK_PERS2}" ] && [ "${TOK_MODE}" = "600" ] && [ "${P24_ST}" = "200" ]; then
+  step_ok "24) auto-generated token persists (0600) across restart and preserves cookies"
+else
+  step_fail "24) token persistence failed (same=$(test "${TOK_PERS1}" = "${TOK_PERS2}" && echo yes || echo no) mode=${TOK_MODE} st=${P24_ST})"
+fi
+
+# 25) One-time ?key= ticket works once (sets cookie + inlines status) and fails on replay
+P25_MINT=$(curl -s -o "${WORK}/p25_mint.json" -w '%{http_code}' --max-time 2 -X POST -H "X-Auth-Token: ${TOK_PERS2}" "http://127.0.0.1:${PERS_PORT}/api/auth/ticket" 2>/dev/null)
+OTK=$(python3 -c "import json; print(json.load(open('${WORK}/p25_mint.json')).get('key',''))" 2>/dev/null || true)
+P25_USE1=$(curl -s -D "${WORK}/p25_h1.txt" -o "${WORK}/p25_b1.html" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PERS_PORT}/?key=${OTK}" 2>/dev/null)
+P25_USE2=$(curl -s -D "${WORK}/p25_h2.txt" -o "${WORK}/p25_b2.html" -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PERS_PORT}/?key=${OTK}" 2>/dev/null)
+if [ "${P25_MINT}" = "200" ] && [ "${#OTK}" -eq 32 ] && [ "${P25_USE1}" = "200" ] && grep -qi "Set-Cookie: tr_token=${TOK_PERS2}" "${WORK}/p25_h1.txt" && grep -q 'window.__trInitialStatus=' "${WORK}/p25_b1.html" && [ "${P25_USE2}" = "200" ] && ! grep -qi "Set-Cookie: tr_token=" "${WORK}/p25_h2.txt" && ! grep -q 'window.__trInitialStatus=' "${WORK}/p25_b2.html"; then
+  step_ok "25) one-time ?key= ticket exchanges once into cookie+inline status and rejects replay"
+else
+  step_fail "25) ticket flow failed (mint=${P25_MINT} len=${#OTK} u1=${P25_USE1} u2=${P25_USE2})"
+fi
+
+# 26) Must-fail: unauthenticated POST /api/auth/ticket returns 401
+P26_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -X POST "http://127.0.0.1:${PERS_PORT}/api/auth/ticket" 2>/dev/null)
+if [ "${P26_CODE}" = "401" ]; then
+  step_ok "26) unauthenticated POST /api/auth/ticket rejected with 401"
+else
+  step_fail "26) unauthenticated ticket mint returned ${P26_CODE}"
+fi
+"${TRLINUX}" stop --json --state "${STATE}-pers" >/dev/null 2>&1 || true
+rm -f "${STATE}-pers.token"
 sleep 0.2
 
 echo "ACL-E2E: ${pass}/${total} (skip=${skip})"

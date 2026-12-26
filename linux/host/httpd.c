@@ -20,11 +20,20 @@
 #include <unistd.h>
 
 #define TR_MAX_CIDRS 32
+#define TR_MAX_TICKETS 16
+#define TR_TOKEN_HEX_LEN 32
 
 typedef struct {
     uint32_t net;  /* host byte order, masked */
     uint32_t mask; /* host byte order */
 } tr_cidr_t;
+
+typedef struct {
+    char key[TR_TOKEN_HEX_LEN + 1];
+    uint64_t created_ms;
+    uint64_t expires_ms;
+    int used;
+} tr_ticket_t;
 
 #define TR_HTTPD_READ_BUF_CAP 16384u
 #define TR_HTTPD_RESP_BUF_CAP 65536u
@@ -37,11 +46,62 @@ struct tr_httpd {
     uint16_t bound_port;
     tr_cidr_t cidrs[TR_MAX_CIDRS];
     size_t cidr_count;
+    pthread_mutex_t ticket_mu;
+    tr_ticket_t tickets[TR_MAX_TICKETS];
     /* Heap scratch buffers reused across serial connections (musl 128 KB stack safe) */
     tr_http_req *req_buf;
     char *read_buf;
     char *resp_buf;
 };
+
+static uint64_t httpd_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static void secure_wipe(void *ptr, size_t len) {
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
+static int is_valid_hex32(const char *s) {
+    if (!s) return 0;
+    for (size_t i = 0; i < TR_TOKEN_HEX_LEN; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return s[TR_TOKEN_HEX_LEN] == '\0';
+}
+
+static int gen_random_hex32(char out[TR_TOKEN_HEX_LEN + 1]) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t buf[16];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t got = 0;
+    while (got < sizeof(buf)) {
+        ssize_t n = read(fd, buf + got, sizeof(buf) - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        out[i * 2] = hex[(buf[i] >> 4) & 0xf];
+        out[i * 2 + 1] = hex[buf[i] & 0xf];
+    }
+    out[TR_TOKEN_HEX_LEN] = '\0';
+    secure_wipe(buf, sizeof(buf));
+    return 0;
+}
 
 static int parse_cidrs(const char *spec, tr_cidr_t *out, size_t cap, size_t *count_out) {
     *count_out = 0;
@@ -254,6 +314,233 @@ static int cookie_has_token(const char *cookie, const char *token) {
     return 0;
 }
 
+int tr_httpd_format_set_cookie(char *out, size_t cap, const char *token,
+                               uint32_t max_age_sec, int secure) {
+    if (!out || cap == 0 || !token || !token[0]) return -1;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        if (*p < 0x21 || *p == ';' || *p == ',' || *p == '"' || *p == '\\' || *p >= 0x7f) {
+            return -1;
+        }
+    }
+    int n;
+    if (max_age_sec > 0) {
+        n = snprintf(out, cap,
+                     "Set-Cookie: tr_token=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%u%s\r\n",
+                     token, (unsigned)max_age_sec, secure ? "; Secure" : "");
+    } else {
+        n = snprintf(out, cap,
+                     "Set-Cookie: tr_token=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                     token, secure ? "; Secure" : "");
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+int tr_httpd_escape_inline_json(const char *json, size_t json_len,
+                                char *out, size_t out_cap) {
+    if (!json) return -1;
+    size_t need = 0;
+    for (size_t i = 0; i < json_len; i++) {
+        unsigned char c = (unsigned char)json[i];
+        const char *esc = NULL;
+        size_t adv = 1;
+        if (c == '<') esc = "\\u003c";
+        else if (c == '>') esc = "\\u003e";
+        else if (c == '&') esc = "\\u0026";
+        else if (c == 0xe2 && i + 2 < json_len && (unsigned char)json[i + 1] == 0x80 &&
+                 ((unsigned char)json[i + 2] == 0xa8 || (unsigned char)json[i + 2] == 0xa9)) {
+            esc = ((unsigned char)json[i + 2] == 0xa8) ? "\\u2028" : "\\u2029";
+            adv = 3;
+        }
+        if (esc) {
+            if (out && need + 6 < out_cap) memcpy(out + need, esc, 6);
+            need += 6;
+            i += adv - 1;
+        } else {
+            if (out && need + 1 < out_cap) out[need] = (char)c;
+            need += 1;
+        }
+    }
+    if (out) {
+        if (need >= out_cap) return -1;
+        out[need] = '\0';
+    }
+    return (int)need;
+}
+
+int tr_httpd_token_file_load_or_create(const char *path, char *out, size_t cap,
+                                       int *created_out) {
+    if (!path || !path[0] || !out || cap <= TR_TOKEN_HEX_LEN) return -1;
+    if (created_out) *created_out = 0;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0077) != 0) {
+            close(fd);
+            return -1;
+        }
+        char buf[64];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return -1;
+        buf[n] = '\0';
+        trim_end(buf);
+        if (!is_valid_hex32(buf)) return -1;
+        memcpy(out, buf, TR_TOKEN_HEX_LEN + 1);
+        secure_wipe(buf, sizeof(buf));
+        return 0;
+    }
+    if (errno != ENOENT) return -1;
+
+    /* Ensure parent directory exists with 0700 (best-effort if already present). */
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < 512) {
+            char dir[512];
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            (void)mkdir(dir, 0700);
+        }
+    }
+
+    char tok[TR_TOKEN_HEX_LEN + 1];
+    if (gen_random_hex32(tok) != 0) return -1;
+
+    char tmp[640];
+    int tn = snprintf(tmp, sizeof(tmp), "%.600s.tmp.XXXXXX", path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp)) {
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    int tfd = mkostemp(tmp, O_CLOEXEC);
+    if (tfd < 0) {
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    if (fchmod(tfd, 0600) != 0) {
+        close(tfd);
+        unlink(tmp);
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    char line[TR_TOKEN_HEX_LEN + 2];
+    memcpy(line, tok, TR_TOKEN_HEX_LEN);
+    line[TR_TOKEN_HEX_LEN] = '\n';
+    size_t want = TR_TOKEN_HEX_LEN + 1;
+    ssize_t wr = write(tfd, line, want);
+    secure_wipe(line, sizeof(line));
+    if (wr != (ssize_t)want) {
+        close(tfd);
+        unlink(tmp);
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    (void)fsync(tfd);
+    if (close(tfd) != 0) {
+        unlink(tmp);
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        secure_wipe(tok, sizeof(tok));
+        return -1;
+    }
+    memcpy(out, tok, TR_TOKEN_HEX_LEN + 1);
+    secure_wipe(tok, sizeof(tok));
+    if (created_out) *created_out = 1;
+    return 0;
+}
+
+int tr_httpd_mint_ticket(tr_httpd *h, char *out, size_t out_cap, uint32_t ttl_sec) {
+    if (!h || !out || out_cap <= TR_TOKEN_HEX_LEN) return -1;
+    char key[TR_TOKEN_HEX_LEN + 1];
+    if (gen_random_hex32(key) != 0) return -1;
+    uint64_t now = httpd_mono_ms();
+    uint64_t exp = now + (uint64_t)ttl_sec * 1000ull;
+
+    pthread_mutex_lock(&h->ticket_mu);
+    size_t pick = 0;
+    uint64_t oldest = UINT64_MAX;
+    int found_free = 0;
+    for (size_t i = 0; i < TR_MAX_TICKETS; i++) {
+        tr_ticket_t *t = &h->tickets[i];
+        if (t->key[0] == '\0' || t->used || now > t->expires_ms) {
+            pick = i;
+            found_free = 1;
+            break;
+        }
+        if (t->created_ms < oldest) {
+            oldest = t->created_ms;
+            pick = i;
+        }
+    }
+    (void)found_free;
+    memcpy(h->tickets[pick].key, key, TR_TOKEN_HEX_LEN + 1);
+    h->tickets[pick].created_ms = now;
+    h->tickets[pick].expires_ms = exp;
+    h->tickets[pick].used = 0;
+    pthread_mutex_unlock(&h->ticket_mu);
+
+    memcpy(out, key, TR_TOKEN_HEX_LEN + 1);
+    secure_wipe(key, sizeof(key));
+    return 0;
+}
+
+int tr_httpd_consume_ticket(tr_httpd *h, const char *key) {
+    if (!h || !is_valid_hex32(key)) return 0;
+    uint64_t now = httpd_mono_ms();
+    int matched = 0;
+    size_t match_idx = 0;
+
+    pthread_mutex_lock(&h->ticket_mu);
+    for (size_t i = 0; i < TR_MAX_TICKETS; i++) {
+        tr_ticket_t *t = &h->tickets[i];
+        int ok = token_match(t->key, key);
+        if (ok && !t->used && now < t->expires_ms && !matched) {
+            matched = 1;
+            match_idx = i;
+        }
+    }
+    if (matched) {
+        h->tickets[match_idx].used = 1;
+        secure_wipe(h->tickets[match_idx].key, sizeof(h->tickets[match_idx].key));
+    }
+    pthread_mutex_unlock(&h->ticket_mu);
+    return matched;
+}
+
+static int req_is_https(const tr_http_req *req) {
+    return req && req->x_forwarded_proto[0] && header_eq(req->x_forwarded_proto, "https");
+}
+
+static int extract_json_str(const char *body, const char *field, char *out, size_t cap) {
+    if (!body || !field || !out || cap == 0) return 0;
+    out[0] = '\0';
+    char pat[64];
+    int pn = snprintf(pat, sizeof(pat), "\"%s\"", field);
+    if (pn < 0 || (size_t)pn >= sizeof(pat)) return 0;
+    const char *p = strstr(body, pat);
+    if (!p) return 0;
+    p = strchr(p + pn, ':');
+    if (!p) return 0;
+    p = skip_ws(p + 1);
+    if (*p != '"') return 0;
+    p++;
+    const char *e = strchr(p, '"');
+    if (!e) return 0;
+    size_t n = (size_t)(e - p);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 1;
+}
+
 static int req_has_valid_token(const tr_http_req *req, const char *token) {
     if (!token || !token[0]) return 1; /* no token configured => open */
     char qtok[256];
@@ -346,6 +633,8 @@ static int read_request(int fd, tr_http_req *req, char *buf, size_t buf_cap, con
                 strncpy(req->origin, val, sizeof(req->origin)-1);
             } else if (header_eq(name, "Sec-Fetch-Site")) {
                 strncpy(req->sec_fetch_site, val, sizeof(req->sec_fetch_site)-1);
+            } else if (header_eq(name, "X-Forwarded-Proto")) {
+                strncpy(req->x_forwarded_proto, val, sizeof(req->x_forwarded_proto)-1);
             }
         }
         hp = e;
@@ -378,7 +667,13 @@ static int path_is_safe(const char *p) {
     return 1;
 }
 
-static int serve_static(int fd, const tr_http_req *req, const char *web_root, const char *extra_hdrs) {
+static int path_ends_with(const char *s, const char *suffix) {
+    size_t sl = strlen(s), su = strlen(suffix);
+    return sl >= su && strcmp(s + sl - su, suffix) == 0;
+}
+
+static int serve_static(tr_httpd *h, int fd, const tr_http_req *req, const char *web_root,
+                        const char *extra_hdrs, int inline_status_allowed) {
     if (!web_root || !web_root[0]) return 0;
     char rel[512];
     strncpy(rel, req->path, sizeof(rel)-1); rel[sizeof(rel)-1] = '\0';
@@ -417,11 +712,50 @@ static int serve_static(int fd, const tr_http_req *req, const char *web_root, co
     long sz = ftell(f);
     if (sz < 0) { fclose(f); send_simple(fd, 500, "text/plain", "error", 5, NULL); return 1; }
     rewind(f);
-    char *data = (char *)malloc((size_t)sz);
+    char *data = (char *)malloc((size_t)sz + 1u);
     if (!data) { fclose(f); send_simple(fd, 500, "text/plain", "oom", 3, NULL); return 1; }
     size_t rd = fread(data, 1, (size_t)sz, f);
     fclose(f);
+    data[rd] = '\0';
     const char *ctype = guess_ctype(full);
+
+    if (inline_status_allowed && h && h->cfg.inline_status_fn && h->resp_buf &&
+        path_ends_with(full, "/index.html") && strcmp(ctype, "text/html; charset=utf-8") == 0) {
+        int sn = h->cfg.inline_status_fn(h->cfg.user, h->resp_buf, TR_HTTPD_RESP_BUF_CAP);
+        if (sn > 0 && (size_t)sn < TR_HTTPD_RESP_BUF_CAP) {
+            int esc_len = tr_httpd_escape_inline_json(h->resp_buf, (size_t)sn, NULL, 0);
+            if (esc_len > 0) {
+                char *esc = (char *)malloc((size_t)esc_len + 1u);
+                if (esc && tr_httpd_escape_inline_json(h->resp_buf, (size_t)sn, esc, (size_t)esc_len + 1u) == esc_len) {
+                    const char *ins = strstr(data, "<script");
+                    if (!ins) ins = strstr(data, "</head>");
+                    if (ins) {
+                        static const char prefix[] = "<script>window.__trInitialStatus=";
+                        static const char suffix[] = ";</script>\n    ";
+                        size_t pre_off = (size_t)(ins - data);
+                        size_t tail_len = rd - pre_off;
+                        size_t total = pre_off + (sizeof(prefix) - 1) + (size_t)esc_len + (sizeof(suffix) - 1) + tail_len;
+                        char *merged = (char *)malloc(total);
+                        if (merged) {
+                            char *wp = merged;
+                            memcpy(wp, data, pre_off); wp += pre_off;
+                            memcpy(wp, prefix, sizeof(prefix) - 1); wp += sizeof(prefix) - 1;
+                            memcpy(wp, esc, (size_t)esc_len); wp += (size_t)esc_len;
+                            memcpy(wp, suffix, sizeof(suffix) - 1); wp += sizeof(suffix) - 1;
+                            memcpy(wp, ins, tail_len);
+                            send_simple(fd, 200, ctype, merged, total, extra_hdrs);
+                            free(merged);
+                            free(esc);
+                            free(data);
+                            return 1;
+                        }
+                    }
+                }
+                free(esc);
+            }
+        }
+    }
+
     send_simple(fd, 200, ctype, data, rd, extra_hdrs);
     free(data);
     return 1;
@@ -442,7 +776,11 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
     int is_status = (strcmp(path, "/status") == 0 || strcmp(path, "/api/status") == 0);
     int is_offer = (strcmp(path, "/offer") == 0 || strcmp(path, "/api/offer") == 0);
     int is_auth = (strcmp(path, "/api/auth") == 0);
+    int is_ticket = (strcmp(path, "/api/auth/ticket") == 0);
     int is_api = (strncmp(path, "/api/", 5) == 0) || strcmp(path, "/api") == 0;
+    int is_index_route = (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 ||
+                          strncmp(path, "/display/", 9) == 0);
+    int is_https = req_is_https(req_p);
 
     /* P3: Host/Origin/Sec-Fetch-Site validation (after CIDR, before auth). */
     {
@@ -480,8 +818,8 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
          * client (curl/script); source IP already passed CIDR allowlist. */
     }
 
-    /* POST /api/auth compatibility for upstream viewer token prompt (the
-     * only endpoint exempt from token auth in token mode). */
+    /* POST /api/auth compatibility for upstream viewer token prompt and one-time
+     * ticket exchange (the only endpoint exempt from token auth in token mode). */
     if (is_auth && strcmp(req_p->method, "POST") == 0) {
         if (!h->cfg.token || !h->cfg.token[0]) {
             const char *ok_body = "{\"ok\":true}";
@@ -489,30 +827,20 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
             return;
         }
         char tok[256] = {0};
-        const char *p = strstr(req_p->body, "\"token\"");
-        if (p) {
-            p = strchr(p + 7, ':');
-            if (p) {
-                p = strchr(p, '"');
-                if (p) {
-                    p++;
-                    const char *e = strchr(p, '"');
-                    if (e) {
-                        size_t n = (size_t)(e - p);
-                        if (n >= sizeof(tok)) n = sizeof(tok) - 1;
-                        memcpy(tok, p, n);
-                        tok[n] = '\0';
-                    }
-                }
-            }
-        }
-        if (token_match(h->cfg.token, tok)) {
+        char key[256] = {0};
+        extract_json_str(req_p->body, "token", tok, sizeof(tok));
+        extract_json_str(req_p->body, "key", key, sizeof(key));
+        int ok = token_match(h->cfg.token, tok) || (key[0] && tr_httpd_consume_ticket(h, key));
+        secure_wipe(tok, sizeof(tok));
+        secure_wipe(key, sizeof(key));
+        if (ok) {
             char chdr[512];
-            snprintf(chdr, sizeof(chdr),
-                     "Set-Cookie: tr_token=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                     h->cfg.token);
+            chdr[0] = '\0';
+            tr_httpd_format_set_cookie(chdr, sizeof(chdr), h->cfg.token,
+                                       h->cfg.cookie_ttl_sec, is_https);
             const char *ok_body = "{\"ok\":true}";
-            send_simple(fd, 200, "application/json; charset=utf-8", ok_body, strlen(ok_body), chdr);
+            send_simple(fd, 200, "application/json; charset=utf-8", ok_body, strlen(ok_body),
+                        chdr[0] ? chdr : NULL);
         } else {
             const char *err_body = "{\"error\":\"unauthorized\",\"authRequired\":true}";
             send_simple(fd, 401, "application/json; charset=utf-8", err_body, strlen(err_body), NULL);
@@ -521,12 +849,28 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
     }
 
     char cookie_hdr[512]; cookie_hdr[0] = '\0';
+    int query_authed = 0;
     if (h->cfg.token && h->cfg.token[0]) {
         char qtok[256];
+        char qkey[256];
         if (find_query_param(req_p->query, "token", qtok, sizeof(qtok)) && token_match(h->cfg.token, qtok)) {
-            snprintf(cookie_hdr, sizeof(cookie_hdr),
-                     "Set-Cookie: tr_token=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                     h->cfg.token);
+            tr_httpd_format_set_cookie(cookie_hdr, sizeof(cookie_hdr), h->cfg.token,
+                                       h->cfg.cookie_ttl_sec, is_https);
+            query_authed = 1;
+        } else if (find_query_param(req_p->query, "key", qkey, sizeof(qkey)) &&
+                   tr_httpd_consume_ticket(h, qkey)) {
+            tr_httpd_format_set_cookie(cookie_hdr, sizeof(cookie_hdr), h->cfg.token,
+                                       h->cfg.cookie_ttl_sec, is_https);
+            query_authed = 1;
+        }
+        secure_wipe(qtok, sizeof(qtok));
+        secure_wipe(qkey, sizeof(qkey));
+        /* Sliding cookie renewal on active authenticated GET / or /api/status. */
+        if (!cookie_hdr[0] && h->cfg.cookie_ttl_sec > 0 &&
+            strcmp(req_p->method, "GET") == 0 && (is_status || is_index_route) &&
+            cookie_has_token(req_p->cookie, h->cfg.token)) {
+            tr_httpd_format_set_cookie(cookie_hdr, sizeof(cookie_hdr), h->cfg.token,
+                                       h->cfg.cookie_ttl_sec, is_https);
         }
     }
 
@@ -535,13 +879,42 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
      * POST /api/auth, handled above. Unknown /api/ paths return 401
      * before 404 so callers cannot enumerate the surface. CIDR 403 is
      * handled in accept_thread and is not an auth response. */
+    int authed = query_authed || req_has_valid_token(req_p, h->cfg.token);
     int protected_path = is_api || is_status || is_offer;
     if (protected_path) {
-        if (!req_has_valid_token(req_p, h->cfg.token)) {
+        if (!authed) {
             const char *body = "{\"error\":\"unauthorized\",\"code\":\"unauthorized\",\"authRequired\":true}";
             send_simple(fd, 401, "application/json; charset=utf-8", body, strlen(body), NULL);
             return;
         }
+    }
+
+    /* Authenticated one-time ticket minting (POST /api/auth/ticket). */
+    if (is_ticket) {
+        if (strcmp(req_p->method, "POST") != 0) {
+            send_simple(fd, 405, "application/json; charset=utf-8", "{\"error\":\"method not allowed\"}", 30, NULL);
+            return;
+        }
+        if (!h->cfg.token || !h->cfg.token[0]) {
+            const char *b = "{\"ok\":true,\"authMode\":\"none\",\"key\":\"\",\"expiresIn\":0}";
+            send_simple(fd, 200, "application/json; charset=utf-8", b, strlen(b), NULL);
+            return;
+        }
+        char tkey[TR_TOKEN_HEX_LEN + 1];
+        if (tr_httpd_mint_ticket(h, tkey, sizeof(tkey), TR_HTTPD_TICKET_TTL_SEC) != 0) {
+            const char *b = "{\"ok\":false,\"error\":\"ticket mint failed\"}";
+            send_simple(fd, 500, "application/json; charset=utf-8", b, strlen(b), NULL);
+            return;
+        }
+        char tbody[160];
+        int tn = snprintf(tbody, sizeof(tbody),
+                          "{\"ok\":true,\"key\":\"%s\",\"expiresIn\":%u}",
+                          tkey, (unsigned)TR_HTTPD_TICKET_TTL_SEC);
+        secure_wipe(tkey, sizeof(tkey));
+        send_simple(fd, 200, "application/json; charset=utf-8", tbody, (size_t)tn,
+                    cookie_hdr[0] ? cookie_hdr : NULL);
+        secure_wipe(tbody, sizeof(tbody));
+        return;
     }
 
     if (is_status || is_offer || is_api) {
@@ -581,7 +954,8 @@ static void handle_client(tr_httpd *h, int fd, const char *remote_ip) {
         send_simple(fd, 405, "application/json", "{\"error\":\"method not allowed\"}", 30, NULL);
         return;
     }
-    if (!serve_static(fd, req_p, h->cfg.web_root, cookie_hdr[0] ? cookie_hdr : NULL)) {
+    int inline_ok = (strcmp(req_p->method, "GET") == 0) && authed;
+    if (!serve_static(h, fd, req_p, h->cfg.web_root, cookie_hdr[0] ? cookie_hdr : NULL, inline_ok)) {
         send_simple(fd, 404, "text/plain; charset=utf-8", "not found", 9, NULL);
     }
 }
@@ -625,9 +999,11 @@ tr_httpd *tr_httpd_create(const tr_httpd_config *cfg) {
     if (!h) return NULL;
     h->cfg = *cfg;
     h->listen_fd = -1;
+    pthread_mutex_init(&h->ticket_mu, NULL);
     if (cfg->allow_cidrs && cfg->allow_cidrs[0]) {
         if (parse_cidrs(cfg->allow_cidrs, h->cidrs, TR_MAX_CIDRS, &h->cidr_count) != 0) {
             fprintf(stderr, "[tr_httpd] invalid allow_cidrs: %s\n", cfg->allow_cidrs);
+            pthread_mutex_destroy(&h->ticket_mu);
             free(h);
             return NULL;
         }
@@ -636,6 +1012,7 @@ tr_httpd *tr_httpd_create(const tr_httpd_config *cfg) {
     h->read_buf = (char *)malloc(TR_HTTPD_READ_BUF_CAP);
     h->resp_buf = (char *)malloc(TR_HTTPD_RESP_BUF_CAP);
     if (!h->req_buf || !h->read_buf || !h->resp_buf) {
+        pthread_mutex_destroy(&h->ticket_mu);
         free(h->req_buf);
         free(h->read_buf);
         free(h->resp_buf);
@@ -710,6 +1087,8 @@ void tr_httpd_stop(tr_httpd *h) {
 void tr_httpd_destroy(tr_httpd *h) {
     if (!h) return;
     if (h->running) tr_httpd_stop(h);
+    secure_wipe(h->tickets, sizeof(h->tickets));
+    pthread_mutex_destroy(&h->ticket_mu);
     free(h->req_buf);
     free(h->read_buf);
     free(h->resp_buf);

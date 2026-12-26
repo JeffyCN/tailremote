@@ -128,6 +128,14 @@ if(EXISTS "${TAILRTC_SRC_DIR}/CMakeLists.txt")
     target_compile_options(trlinux PRIVATE -Wall -Wextra -Werror)
   endif()
 
+  add_executable(test_auth_cookie tests/test_auth_cookie.c host/httpd.c host/httpd.h)
+  target_include_directories(test_auth_cookie PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(test_auth_cookie PRIVATE Threads::Threads)
+  if(NOT MSVC)
+    target_compile_options(test_auth_cookie PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME test_auth_cookie COMMAND test_auth_cookie)
+
   # E2E peer helper (ICE+DTLS peer used by HOST-E2E). Uses tailrtc internals.
   set(E2E_PEER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../tests/e2e/e2e_peer.c")
   if(EXISTS "${E2E_PEER_SRC}")

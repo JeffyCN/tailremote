@@ -577,6 +577,10 @@ int tr_vaapi_parse_encoder_pref(const char *s, tr_media_encoder_pref_t *out) {
         *out = TR_MEDIA_ENCODER_VAAPI;
         return 0;
     }
+    if (strcasecmp(s, "gst") == 0) {
+        *out = TR_MEDIA_ENCODER_GST;
+        return 0;
+    }
     if (strcasecmp(s, "x264") == 0) {
         *out = TR_MEDIA_ENCODER_X264;
         return 0;

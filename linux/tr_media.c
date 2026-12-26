@@ -184,18 +184,21 @@ struct tr_media {
     uint64_t last_no_damage_hash;
     int have_no_damage_hash;
 
-    /* encoder (x264 + optional dlopen VAAPI backend) */
+    /* encoder (x264 + optional dlopen VAAPI / GStreamer backends) */
     x264_t *enc;
     x264_picture_t pic;
     int pic_inited;
     tr_vaapi_enc *vaapi;
+    tr_gst_enc *gst;
     tr_media_encoder_pref_t encoder_pref;
-    int active_encoder_kind; /* __atomic_*: 0=x264, 1=vaapi, 2=tiles */
-    int encoder_fatal;       /* __atomic_*: strict VAAPI fatal halt */
+    int active_encoder_kind; /* __atomic_*: 0=x264, 1=vaapi, 2=tiles, 3=gst */
+    int encoder_fatal;       /* __atomic_*: strict HW encoder fatal halt */
     uint64_t vaapi_fallbacks;/* __atomic_* */
+    uint64_t gst_fallbacks;  /* __atomic_* */
     uint64_t enc_errors;     /* __atomic_* */
     uint64_t dropped_frames; /* __atomic_* */
     uint64_t last_cap_to_enc_us; /* __atomic_* */
+    char active_gst_elem[64];/* protected by ctrl_mu */
     char last_enc_err[128];  /* protected by ctrl_mu */
     uint8_t *sps;
     size_t sps_len;
@@ -1139,7 +1142,8 @@ void tr_media_bgra_to_i420_strided(const uint8_t *bgra, int w, int h, int bgra_s
 enum {
     TR_ENC_KIND_X264  = 0,
     TR_ENC_KIND_VAAPI = 1,
-    TR_ENC_KIND_TILES = 2
+    TR_ENC_KIND_TILES = 2,
+    TR_ENC_KIND_GST   = 3
 };
 
 static void tr_record_enc_error(tr_media *m, const char *msg) {
@@ -1244,8 +1248,70 @@ static int tr_vaapi_try_open(tr_media *m, int enc_w, int enc_h, char *err, size_
     return 0;
 }
 
-static int tr_encoder_open(tr_media *m, int enc_w, int enc_h, int *vaapi_broken_io) {
+static int tr_gst_try_open(tr_media *m, int enc_w, int enc_h, char *err, size_t err_cap) {
+    int fps = m->cfg.fps > 0 ? m->cfg.fps : 30;
+    pthread_mutex_lock(&m->ctrl_mu);
+    int kbps = m->cur_bitrate_kbps > 0 ? m->cur_bitrate_kbps :
+               (m->cfg.bitrate_kbps > 0 ? m->cfg.bitrate_kbps : 2000);
+    pthread_mutex_unlock(&m->ctrl_mu);
+    int keyint = (m->cfg.keyint_sec > 0 ? m->cfg.keyint_sec : 2) * fps;
+    if (keyint < TR_GST_MIN_KEYINT) keyint = TR_GST_MIN_KEYINT;
+    if (keyint > TR_GST_MAX_KEYINT) keyint = TR_GST_MAX_KEYINT;
+
+    tr_gst_enc_config gcfg;
+    memset(&gcfg, 0, sizeof(gcfg));
+    gcfg.width = enc_w;
+    gcfg.height = enc_h;
+    gcfg.fps = fps;
+    gcfg.bitrate_kbps = kbps;
+    gcfg.keyint = keyint;
+    gcfg.timeout_ms = m->cfg.gst_timeout_ms;
+
+    tr_gst_enc *ge = tr_gst_enc_open(&gcfg, err, err_cap);
+    if (!ge) return -1;
+    m->gst = ge;
+    pthread_mutex_lock(&m->ctrl_mu);
+    snprintf(m->active_gst_elem, sizeof(m->active_gst_elem), "%s", tr_gst_enc_element_name(ge));
+    pthread_mutex_unlock(&m->ctrl_mu);
+    __atomic_store_n(&m->active_encoder_kind, TR_ENC_KIND_GST, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int tr_gst_auto_preferred_first(void) {
+    const char *el = getenv("TR_GST_ENCODER");
+    const char *lp = getenv("TR_GST_LIB_PATH");
+    if ((el && el[0]) || (lp && lp[0])) return 1;
+#if defined(__aarch64__) || defined(__arm__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int tr_encoder_open(tr_media *m, int enc_w, int enc_h,
+                           int *vaapi_broken_io, int *gst_broken_io) {
     int vaapi_broken = vaapi_broken_io ? *vaapi_broken_io : 0;
+    int gst_broken = gst_broken_io ? *gst_broken_io : 0;
+    int valid_hw_dims =
+        (enc_w >= TR_VAAPI_MIN_WIDTH && enc_h >= TR_VAAPI_MIN_HEIGHT &&
+         enc_w <= TR_VAAPI_MAX_WIDTH && enc_h <= TR_VAAPI_MAX_HEIGHT &&
+         (enc_w & 1) == 0 && (enc_h & 1) == 0);
+
+    if (m->encoder_pref == TR_MEDIA_ENCODER_GST) {
+        char gerr[192] = {0};
+        if (tr_gst_try_open(m, enc_w, enc_h, gerr, sizeof(gerr)) == 0) {
+            tr_log(&m->cfg, "encoder: gst(%s) %dx%d fps=%d kbps=%d (strict)",
+                   tr_gst_enc_element_name(m->gst),
+                   enc_w, enc_h, m->cfg.fps > 0 ? m->cfg.fps : 30, m->cur_bitrate_kbps);
+            return 0;
+        }
+        tr_record_enc_error(m, gerr[0] ? gerr : "gst strict open failed");
+        __atomic_add_fetch(&m->enc_errors, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->encoder_fatal, 1, __ATOMIC_RELEASE);
+        tr_log(&m->cfg, "ERROR: strict gst open failed at %dx%d: %s", enc_w, enc_h, gerr);
+        return -4;
+    }
+
     if (m->encoder_pref == TR_MEDIA_ENCODER_VAAPI) {
         char verr[128] = {0};
         if (tr_vaapi_try_open(m, enc_w, enc_h, verr, sizeof(verr)) == 0) {
@@ -1260,20 +1326,38 @@ static int tr_encoder_open(tr_media *m, int enc_w, int enc_h, int *vaapi_broken_
         return -4;
     }
 
-    if (m->encoder_pref == TR_MEDIA_ENCODER_AUTO && !vaapi_broken &&
-        enc_w >= TR_VAAPI_MIN_WIDTH && enc_h >= TR_VAAPI_MIN_HEIGHT &&
-        enc_w <= TR_VAAPI_MAX_WIDTH && enc_h <= TR_VAAPI_MAX_HEIGHT &&
-        (enc_w & 1) == 0 && (enc_h & 1) == 0) {
-        char verr[128] = {0};
-        if (tr_vaapi_try_open(m, enc_w, enc_h, verr, sizeof(verr)) == 0) {
-            tr_log(&m->cfg, "encoder: vaapi %dx%d fps=%d kbps=%d (auto)",
-                   enc_w, enc_h, m->cfg.fps > 0 ? m->cfg.fps : 30, m->cur_bitrate_kbps);
-            return 0;
+    if (m->encoder_pref == TR_MEDIA_ENCODER_AUTO && valid_hw_dims) {
+        int gst_first = tr_gst_auto_preferred_first();
+        for (int pass = 0; pass < 2; pass++) {
+            int try_gst = (pass == 0) ? gst_first : !gst_first;
+            if (try_gst) {
+                if (gst_broken) continue;
+                char gerr[192] = {0};
+                if (tr_gst_try_open(m, enc_w, enc_h, gerr, sizeof(gerr)) == 0) {
+                    tr_log(&m->cfg, "encoder: gst(%s) %dx%d fps=%d kbps=%d (auto)",
+                           tr_gst_enc_element_name(m->gst),
+                           enc_w, enc_h, m->cfg.fps > 0 ? m->cfg.fps : 30, m->cur_bitrate_kbps);
+                    return 0;
+                }
+                if (gst_broken_io) *gst_broken_io = 1;
+                gst_broken = 1;
+                tr_log(&m->cfg, "gst hw encoder unavailable at %dx%d (%s)",
+                       enc_w, enc_h, gerr[0] ? gerr : "unknown");
+            } else {
+                if (vaapi_broken) continue;
+                char verr[128] = {0};
+                if (tr_vaapi_try_open(m, enc_w, enc_h, verr, sizeof(verr)) == 0) {
+                    tr_log(&m->cfg, "encoder: vaapi %dx%d fps=%d kbps=%d (auto)",
+                           enc_w, enc_h, m->cfg.fps > 0 ? m->cfg.fps : 30, m->cur_bitrate_kbps);
+                    return 0;
+                }
+                if (vaapi_broken_io) *vaapi_broken_io = 1;
+                vaapi_broken = 1;
+                tr_record_enc_error(m, verr[0] ? verr : "vaapi open failed");
+                tr_log(&m->cfg, "vaapi unavailable at %dx%d (%s); falling back to x264",
+                       enc_w, enc_h, verr[0] ? verr : "unknown");
+            }
         }
-        if (vaapi_broken_io) *vaapi_broken_io = 1;
-        tr_record_enc_error(m, verr[0] ? verr : "vaapi open failed");
-        tr_log(&m->cfg, "vaapi unavailable at %dx%d (%s); falling back to x264",
-               enc_w, enc_h, verr[0] ? verr : "unknown");
     }
 
     int xrc = tr_x264_open(m, enc_w, enc_h);
@@ -1285,6 +1369,7 @@ static int tr_encoder_open(tr_media *m, int enc_w, int enc_h, int *vaapi_broken_
 }
 
 static void tr_encoder_close(tr_media *m) {
+    if (m->gst) { tr_gst_enc_close(m->gst); m->gst = NULL; }
     if (m->vaapi) { tr_vaapi_enc_close(m->vaapi); m->vaapi = NULL; }
     if (m->enc) { x264_encoder_close(m->enc); m->enc = NULL; }
     if (m->pic_inited) { x264_picture_clean(&m->pic); m->pic_inited = 0; }
@@ -1293,13 +1378,24 @@ static void tr_encoder_close(tr_media *m) {
 }
 
 static int tr_apply_controls(tr_media *m) {
-    /* F-06: snapshot under ctrl_mu, release lock BEFORE any libva/x264 call */
+    /* F-06: snapshot under ctrl_mu, release lock BEFORE any libva/gst/x264 call */
     pthread_mutex_lock(&m->ctrl_mu);
     uint32_t want_bps = m->want_bitrate_bps;
     m->want_bitrate_bps = 0;
     pthread_mutex_unlock(&m->ctrl_mu);
 
     if (!want_bps) return 0;
+
+    if (m->gst) {
+        int rc = tr_gst_enc_set_bitrate(m->gst, want_bps);
+        if (rc != TR_GST_OK) {
+            tr_record_enc_error(m, "gst set_bitrate failed");
+            __atomic_add_fetch(&m->enc_errors, 1, __ATOMIC_RELAXED);
+            tr_log(&m->cfg, "gst set_target_bitrate %u bps failed (rc=%d)", want_bps, rc);
+            return rc;
+        }
+        return 0;
+    }
 
     if (m->vaapi) {
         int rc = tr_vaapi_enc_set_bitrate(m->vaapi, want_bps);
@@ -1407,9 +1503,63 @@ static int tr_encode_x264_bgra(tr_media *m, const uint8_t *bgra, uint64_t pts_us
 }
 
 static int tr_encode_bgra(tr_media *m, const uint8_t *bgra, uint64_t pts_us,
-                          int w, int h, int *vaapi_broken_io) {
+                          int w, int h, int *vaapi_broken_io, int *gst_broken_io) {
     int ctrl_rc = tr_apply_controls(m);
     int force_idr = __atomic_exchange_n(&m->want_keyframe, 0, __ATOMIC_ACQ_REL);
+
+    if (m->gst) {
+        tr_gst_frame_out gout;
+        int grc = (ctrl_rc != 0) ? ctrl_rc :
+            tr_gst_enc_encode(m->gst, bgra, w * 4, force_idr, &gout);
+        if (grc > 0) {
+            uint64_t done_us = tr_now_us();
+            uint64_t lat_us = (done_us >= pts_us) ? (done_us - pts_us) : 0ull;
+            __atomic_store_n(&m->last_cap_to_enc_us, lat_us, __ATOMIC_RELAXED);
+
+            tr_media_frame frame;
+            memset(&frame, 0, sizeof(frame));
+            frame.data = gout.data;
+            frame.len = gout.len;
+            frame.is_keyframe = gout.is_keyframe;
+            frame.pts_90khz = tr_90khz(pts_us - m->t0_us);
+            frame.sps = gout.sps;
+            frame.sps_len = gout.sps_len;
+            frame.pps = gout.pps;
+            frame.pps_len = gout.pps_len;
+            frame.width = w;
+            frame.height = h;
+            frame.capture_ts_us = pts_us;
+            frame.encode_done_ts_us = done_us;
+
+            if (m->cfg.on_frame) m->cfg.on_frame(m->cfg.user, &frame);
+            __atomic_add_fetch(&m->enc_count, 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+
+        const char *gerr = tr_gst_enc_last_error(m->gst);
+        tr_record_enc_error(m, (gerr && gerr[0]) ? gerr : "gst encode failed");
+        __atomic_add_fetch(&m->enc_errors, 1, __ATOMIC_RELAXED);
+        tr_log(&m->cfg, "gst encode error (rc=%d, err=%s)", grc, gerr ? gerr : "");
+
+        tr_encoder_close(m);
+        if (gst_broken_io) *gst_broken_io = 1;
+
+        if (m->encoder_pref == TR_MEDIA_ENCODER_GST) {
+            __atomic_store_n(&m->encoder_fatal, 1, __ATOMIC_RELEASE);
+            return -5;
+        }
+
+        /* Same-frame hot-fallback to x264 with forced IDR */
+        __atomic_add_fetch(&m->gst_fallbacks, 1, __ATOMIC_RELEASE);
+        tr_log(&m->cfg, "gst hot-fallback to x264 at %dx%d (force IDR)", w, h);
+        if (tr_x264_open(m, w, h) != 0) {
+            tr_record_enc_error(m, "x264 fallback open failed");
+            __atomic_add_fetch(&m->enc_errors, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&m->encoder_fatal, 1, __ATOMIC_RELEASE);
+            return -6;
+        }
+        return tr_encode_x264_bgra(m, bgra, pts_us, w, h, 1);
+    }
 
     if (m->vaapi) {
         tr_vaapi_frame_out vout;
@@ -1836,8 +1986,9 @@ static void *tr_encode_thread(void *arg) {
     int enc_h = m->cap_h;
     uint64_t last_epoch = m->session_epoch;
     pthread_mutex_unlock(&m->frame_mu);
-    int have_enc = (m->enc != NULL || m->vaapi != NULL);
+    int have_enc = (m->enc != NULL || m->vaapi != NULL || m->gst != NULL);
     int vaapi_broken = 0; /* F-03: encode-thread exclusive ownership */
+    int gst_broken = 0;   /* encode-thread exclusive ownership */
     int session_fatal = __atomic_load_n(&m->encoder_fatal, __ATOMIC_ACQUIRE);
     uint8_t *enc_scratch = NULL;
     size_t enc_cap = 0;
@@ -1877,10 +2028,11 @@ static void *tr_encode_thread(void *arg) {
                 pthread_cond_wait(&m->frame_cv, &m->frame_mu);
                 continue;
             }
-            /* F-03: clear vaapi_broken/fatal ONLY after old encoder closed & new epoch seen */
+            /* F-03: clear vaapi_broken/gst_broken/fatal ONLY after old encoder closed & new epoch seen */
             if (!have_enc && m->session_epoch != last_epoch) {
                 last_epoch = m->session_epoch;
                 vaapi_broken = 0;
+                gst_broken = 0;
                 session_fatal = 0;
                 __atomic_store_n(&m->encoder_fatal, 0, __ATOMIC_RELEASE);
             }
@@ -2062,7 +2214,7 @@ static void *tr_encode_thread(void *arg) {
             if (!have_enc || m->last_reopen_us == 0 || now - m->last_reopen_us >= 150000ull) {
                 have_pending_reopen = 0;
                 tr_encoder_close(m);
-                if (tr_encoder_open(m, w, h, &vaapi_broken) == 0) {
+                if (tr_encoder_open(m, w, h, &vaapi_broken, &gst_broken) == 0) {
                     enc_w = w;
                     enc_h = h;
                     have_enc = 1;
@@ -2089,7 +2241,7 @@ static void *tr_encode_thread(void *arg) {
             }
         }
         if (have_enc) {
-            int erc = tr_encode_bgra(m, enc_scratch, pts, w, h, &vaapi_broken);
+            int erc = tr_encode_bgra(m, enc_scratch, pts, w, h, &vaapi_broken, &gst_broken);
             if (erc < 0) {
                 if (__atomic_load_n(&m->encoder_fatal, __ATOMIC_ACQUIRE)) {
                     session_fatal = 1;
@@ -2190,7 +2342,7 @@ int tr_media_start(tr_media *m) {
         }
 
         if (m->out_mode == TR_MEDIA_OUT_H264) {
-            if (tr_encoder_open(m, m->cap_w, m->cap_h, NULL) != 0) {
+            if (tr_encoder_open(m, m->cap_w, m->cap_h, NULL, NULL) != 0) {
                 tr_log(&m->cfg, "H264 encoder open failed");
                 free(m->frame_buf); m->frame_buf = NULL; m->frame_buf_sz = 0;
                 tr_close_display(m);
@@ -2441,6 +2593,7 @@ const char *tr_media_active_encoder_name(const tr_media *m) {
     if (!m) return "x264";
     int kind = __atomic_load_n(&((tr_media *)m)->active_encoder_kind, __ATOMIC_ACQUIRE);
     if (kind == TR_ENC_KIND_VAAPI) return "vaapi";
+    if (kind == TR_ENC_KIND_GST) return "gst";
     if (kind == TR_ENC_KIND_TILES) return "tiles";
     return "x264";
 }
@@ -2452,10 +2605,12 @@ int tr_media_get_encoder_stats(const tr_media *m, tr_media_encoder_stats *out) {
     out->active_encoder = tr_media_active_encoder_name(m);
     out->encoder_fatal = __atomic_load_n(&mm->encoder_fatal, __ATOMIC_ACQUIRE);
     out->vaapi_fallbacks = __atomic_load_n(&mm->vaapi_fallbacks, __ATOMIC_ACQUIRE);
+    out->gst_fallbacks = __atomic_load_n(&mm->gst_fallbacks, __ATOMIC_ACQUIRE);
     out->encoder_errors = __atomic_load_n(&mm->enc_errors, __ATOMIC_ACQUIRE);
     out->dropped_frames = __atomic_load_n(&mm->dropped_frames, __ATOMIC_RELAXED);
     out->last_cap_to_enc_us = __atomic_load_n(&mm->last_cap_to_enc_us, __ATOMIC_RELAXED);
     pthread_mutex_lock(&mm->ctrl_mu);
+    snprintf(out->gst_element, sizeof(out->gst_element), "%s", mm->active_gst_elem);
     snprintf(out->last_error, sizeof(out->last_error), "%s", mm->last_enc_err);
     pthread_mutex_unlock(&mm->ctrl_mu);
     return 0;

@@ -30,6 +30,7 @@
 
 #include "tr_tile.h"
 #include "tr_media_vaapi.h"
+#include "tr_media_gst.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,15 +127,18 @@ typedef struct {
     tr_media_encoder_pref_t encoder_pref;
     int encoder_pref_set;       /* 1 = honor encoder_pref over TR_MEDIA_ENCODER env */
     int vaapi_timeout_ms;       /* 0 => default bounded GPU-hang timeout */
+    int gst_timeout_ms;         /* 0 => default bounded GStreamer timeout */
 } tr_media_config;
 
 typedef struct {
-    const char *active_encoder; /* immutable static string: "vaapi", "x264", "tiles" */
-    int encoder_fatal;          /* 1 if strict VAAPI failed fatally in current session */
+    const char *active_encoder; /* immutable static string: "vaapi", "gst", "x264", "tiles" */
+    int encoder_fatal;          /* 1 if strict HW encoder failed fatally in current session */
     uint64_t vaapi_fallbacks;   /* runtime hot-fallbacks from VAAPI to x264 */
+    uint64_t gst_fallbacks;     /* runtime hot-fallbacks from GStreamer to x264 */
     uint64_t encoder_errors;    /* total encoder / BRC / health errors */
     uint64_t dropped_frames;    /* frames skipped during resize coalesce / fatal state */
     uint64_t last_cap_to_enc_us;/* last capture-to-encode latency in microseconds */
+    char gst_element[64];       /* active/selected GStreamer element name, or "" */
     char last_error[128];       /* last encoder error message, or "" */
 } tr_media_encoder_stats;
 

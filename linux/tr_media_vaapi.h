@@ -65,7 +65,8 @@ extern "C" {
 typedef enum {
     TR_MEDIA_ENCODER_AUTO  = 0,
     TR_MEDIA_ENCODER_VAAPI = 1,
-    TR_MEDIA_ENCODER_X264  = 2
+    TR_MEDIA_ENCODER_X264  = 2,
+    TR_MEDIA_ENCODER_GST   = 3
 } tr_media_encoder_pref_t;
 
 typedef struct tr_vaapi_enc tr_vaapi_enc;

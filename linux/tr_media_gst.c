@@ -702,9 +702,9 @@ static int worker_open_pipeline(tr_gst_enc *e) {
         return TR_GST_ERR_OPEN;
     }
 
-    int cur_st = 0, pend_st = 0;
-    tr_guint64 st_timeout = (tr_guint64)e->timeout_ms * 1000000ull;
-    st_rc = e->syms.gst_element_get_state(e->pipeline, &cur_st, &pend_st, st_timeout);
+    /* The sink may need the first buffer to finish preroll. This worker
+     * cannot push it until OPEN returns, so only poll for immediate errors. */
+    st_rc = e->syms.gst_element_get_state(e->pipeline, NULL, NULL, 0);
     if (st_rc == TR_GST_STATE_CHANGE_FAILURE) {
         if (worker_check_bus_error(e) == 0) {
             worker_set_err(e, "gst get_state PLAYING failed for element %s", ename);

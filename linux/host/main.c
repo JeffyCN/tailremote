@@ -1767,6 +1767,9 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
     memset(&enc_stats, 0, sizeof(enc_stats));
     if (app->media) tr_media_get_encoder_stats(app->media, &enc_stats);
     int vaapi_avail = tr_media_vaapi_available();
+    int gst_avail = tr_media_gst_available();
+    const char *gst_elem = enc_stats.gst_element[0]
+        ? enc_stats.gst_element : tr_media_gst_cached_element();
     uint64_t tile_frames_sent = __atomic_load_n(&app->tiles_frames_sent, __ATOMIC_RELAXED);
     uint64_t tile_pkts_sent = __atomic_load_n(&app->tiles_packets_sent, __ATOMIC_RELAXED);
     uint64_t tile_bytes_sent = __atomic_load_n(&app->tiles_bytes_sent, __ATOMIC_RELAXED);
@@ -1881,6 +1884,9 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         "\"encoder\":\"%s\","
         "\"vaapiAvailable\":%s,"
         "\"vaapiFallbacks\":%llu,"
+        "\"gstAvailable\":%s,"
+        "\"gstElement\":\"%s\","
+        "\"gstFallbacks\":%llu,"
         "\"encoderErrors\":%llu,"
         "\"authMode\":\"%s\""
         "}",
@@ -1939,6 +1945,9 @@ static int format_status_json(app_t *app, char *out_buf, size_t out_cap) {
         enc_name,
         vaapi_avail ? "true" : "false",
         (unsigned long long)enc_stats.vaapi_fallbacks,
+        gst_avail ? "true" : "false",
+        gst_elem ? gst_elem : "",
+        (unsigned long long)enc_stats.gst_fallbacks,
         (unsigned long long)enc_stats.encoder_errors,
         app->no_token ? "none" : "token"
     );

@@ -26,7 +26,7 @@ endif()
 message(STATUS "XTST_LIB=${XTST_LIB}")
 
 # --- tr_media (module 2) ---
-add_library(tr_media STATIC tr_media.c tr_media.h tr_tile.c tr_tile.h tr_media_vaapi.c tr_media_vaapi.h)
+add_library(tr_media STATIC tr_media.c tr_media.h tr_tile.c tr_tile.h tr_media_vaapi.c tr_media_vaapi.h tr_media_gst.c tr_media_gst.h)
 target_include_directories(tr_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   ${X11_INCLUDE_DIRS} ${XEXT_INCLUDE_DIRS} ${XFIXES_INCLUDE_DIRS}
   ${XDAMAGE_INCLUDE_DIRS} ${XRANDR_INCLUDE_DIRS} ${X264_INCLUDE_DIRS} ${ALSA_INCLUDE_DIRS})
